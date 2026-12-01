@@ -16,7 +16,13 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools.repo_contract import load_contract, verify_entrypoints, verify_import_directions
+from tools.repo_contract import (
+    load_contract,
+    verify_complexity_ratchet,
+    verify_entrypoints,
+    verify_import_directions,
+    verify_private_access_ratchet,
+)
 from tools.test_runtime import offline_environment, short_temporary_directory
 
 
@@ -66,6 +72,8 @@ def check(root: Path, *, quick: bool) -> None:
         contract = load_contract(root)
         verify_entrypoints(root, contract)
         verify_import_directions(trees, contract)
+        verify_private_access_ratchet(trees, contract)
+        verify_complexity_ratchet(trees, contract)
         run(root, environment, [sys.executable, "-c", """
 import importlib
 from pathlib import Path

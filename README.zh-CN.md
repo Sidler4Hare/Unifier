@@ -22,6 +22,8 @@ Unifier 可在受管的 Debian、Fedora 或 Arch 环境中运行 Linux 应用和
 | Fedora 44 | `fedora44` | DNF | `.rpm` |
 | Arch Linux | `arch` | pacman | `.pkg.tar.zst` |
 
+v0.0.9 开发工作树已接入 **openSUSE Leap 16.1**（`opensuse-leap161`，zypper，RPM）。宿主需要支持 x86-64-v2，并与 SUSE 分属不同派系。Fedora 和 Leap 同时启用时，用 `unifier install --target opensuse-leap161 ./package.rpm` 指定目标。Leap 使用客体已信任的密钥校验本地 RPM。[Leap 适配说明](设计/openSUSE-Leap适配-v0.0.9.md)
+
 宿主须在兼容白名单内，并与客体分属不同发行版派系。Ubuntu 属于 Debian 派系。运行 `unifier compat matrix` 可查看当前宿主可用的目标。[宿主兼容规则](设计/发行版派系白名单与容器关系-2026-10-28.md)
 
 ## 安装

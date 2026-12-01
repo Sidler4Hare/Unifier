@@ -7,8 +7,7 @@ created and leaves no record.
 """
 
 import contextlib
-import datetime as dt
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import fcntl
 import hashlib
 import json
@@ -21,14 +20,15 @@ import sys
 import tempfile
 import time
 import uuid
-from zoneinfo import ZoneInfo
 
-from unifier import package_recovery, package_transaction
+from unifier import hardware_manager, package_recovery, package_transaction
+from unifier.clock import now_iso
+from unifier.package_context import PackageHost, PackageRequest
 # Keep the historical service.parse_desktop_exec import available to callers.
 from unifier.app_entries import (
     desktop_exec_argv, desktop_menu_fields, package_entry_kind, parse_desktop_exec,
 )
-from unifier.camera_device import require_no_native_camera, resolve_camera, validate_saved_camera_mounts
+from unifier.camera_device import resolve_camera, validate_saved_camera_mounts
 from unifier.catalog import (
     plan_change,
     resolve_record_contract,
@@ -95,8 +95,7 @@ from unifier.share_label import (
     volume_options as share_volume_options,
 )
 from unifier.render_node import (
-    FULL_CID, STOPPED, RenderNodeAccessError, render_node_identity, require_no_native_drm,
-    require_stopped, resolve_render_node, validate_saved_mounts,
+    render_node_identity, resolve_render_node, validate_saved_mounts,
 )
 from unifier.runtime import (
     APPLICATION_PYTHON_CHECK,
@@ -131,7 +130,7 @@ LIFECYCLE_SETTLE_POLL_SECONDS = 0.05
 
 
 def now() -> str:
-    return dt.datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+    return now_iso()
 
 
 def _log_progress(message: str) -> None:
@@ -193,6 +192,38 @@ def parse_os_release(text: str) -> dict[str, str]:
     return values
 
 
+_LEGACY_CREATE_FIELDS = (
+    "target_name", "env_id", "shares", "network", "desktop", "session",
+    "user_namespace", "devices", "portals", "gpu", "ipc", "share_label_policy",
+)
+
+
+@dataclass(frozen=True)
+class CreateOptions:
+    """Normalized parameters for creating or resuming a container environment."""
+
+    target_name: str
+    env_id: str | None
+    shares: list[str]
+    network: str = "none"
+    desktop: bool = False
+    session: dict | None = None
+    user_namespace: str = "rootless-default"
+    devices: list[str] | None = None
+    portals: bool | None = False
+    gpu: bool = False
+    ipc: str | None = None
+    share_label_policy: str = "preserve-host"
+    cuda_device: str | None = None
+    provision_desktop_clients: bool = False
+
+    @classmethod
+    def from_legacy(cls, *args, **kwargs) -> "CreateOptions":
+        merged = dict(zip(_LEGACY_CREATE_FIELDS, args))
+        merged.update(kwargs)
+        return cls(**merged)
+
+
 
 class EnvironmentService:
     def __init__(self, root: Path, runtime, config: dict, lock: dict, *,
@@ -224,6 +255,33 @@ class EnvironmentService:
         resolve_record_contract(record)
         return require_relationship(self.compatibility_plan(record["target"]))
 
+    def require_host_compatibility(self, record: dict) -> dict:
+        return self._require_host_compatibility(record)
+
+    def require_owned(self, record: dict) -> ContainerState:
+        return self._require_owned(record)
+
+    def matches_container(self, info: ContainerState, record: dict) -> bool:
+        return self._matches(info, record)
+
+    def require_record_binding(self, record: dict, binding: dict) -> None:
+        self._require_record_binding(record, binding)
+
+    def require_app_execution(self, launch: dict, *, app_instance_uuid=None,
+                              execution_fingerprint=None) -> None:
+        self._require_app_execution(
+            launch, app_instance_uuid=app_instance_uuid,
+            execution_fingerprint=execution_fingerprint)
+
+    def validate_launch_binding(self, launch: dict, *, record: dict | None = None) -> dict:
+        return self._validate_launch_binding(launch, record=record)
+
+    def lifecycle_lock(self, env_id: str):
+        return self._lifecycle_lock(env_id)
+
+    def resolve_managed_portal_mount(self, record: dict):
+        return hardware_manager.resolve_managed_portal_mount(self.root, self.uid, record)
+
     def create(self, target_name: str, env_id: str | None, shares: list[str],
                network: str = "none", desktop: bool = False, session: dict | None = None,
                user_namespace: str = "rootless-default", devices: list[str] | None = None,
@@ -233,18 +291,18 @@ class EnvironmentService:
         # Refuse policy violations before creating even a lock or state directory.
         resolve_target_contract(target_name, self._target(target_name))
         require_relationship(self.compatibility_plan(target_name))
-        env_id = validate_env_id(env_id or target_name)
+        resolved_id = validate_env_id(env_id or target_name)
+        options = CreateOptions(
+            target_name, resolved_id, shares, network, desktop, session, user_namespace,
+            devices, portals, gpu, ipc, share_label_policy, cuda_device, provision_desktop_clients)
         with self._creation_lock():
-            record = self._create_locked(
-                target_name, env_id, shares, network, desktop, session,
-                user_namespace, devices, portals, gpu, ipc, share_label_policy,
-                cuda_device=cuda_device, provision_desktop_clients=provision_desktop_clients)
+            record = self._create_locked(options)
         if desktop_provisioning_failure(record):
             # Package writes take the same management lock as creation. The
             # new record must be committed and the creation lock released first.
             try:
-                self.repair_desktop_clients(env_id, expected_binding=binding_for(record))
-                updated = self.store.load(env_id)
+                self.repair_desktop_clients(resolved_id, expected_binding=binding_for(record))
+                updated = self.store.load(resolved_id)
                 self._require_record_binding(updated, binding_for(record))
                 return updated
             except Exception as exc:
@@ -254,23 +312,16 @@ class EnvironmentService:
                     **record["desktop_client_provisioning"], "detail": str(exc)[-2000:]}}
         return record
 
-    def _create_locked(self, target_name: str, env_id: str, shares: list[str],
-                       network: str, desktop: bool, session: dict | None,
-                       user_namespace: str, devices: list[str] | None,
-                       portals: bool | None, gpu: bool, ipc: str | None,
-                       share_label_policy: str, *, cuda_device: str | None = None,
-                       provision_desktop_clients: bool = False) -> dict:
-        spec, target, host_relationship, desktop_session = self._prepare_create_locked(
-            target_name, env_id, shares, network, desktop, session, user_namespace,
-            devices, portals, gpu, ipc, share_label_policy, cuda_device=cuda_device)
+    def _create_locked(self, options: CreateOptions) -> dict:
+        spec, target, host_relationship, desktop_session = self._prepare_create_locked(options)
         existing = self.runtime.inspect(spec.name)
         if existing is not None:
             raise UnifierError(
                 f"container {spec.name} already exists; this project will not replace it")
         self.runtime.create(spec)
         return self._finish_create(
-            spec, target_name, target, host_relationship, desktop_session,
-            provision_desktop_clients=provision_desktop_clients)
+            spec, options.target_name, target, host_relationship, desktop_session,
+            provision_desktop_clients=options.provision_desktop_clients)
 
     def resume_create(self, target_name: str, env_id: str | None, shares: list[str], *,
                       expected_container_id: str, network: str = "none",
@@ -286,10 +337,10 @@ class EnvironmentService:
         resolve_target_contract(target_name, self._target(target_name))
         require_relationship(self.compatibility_plan(target_name))
         env_id = validate_env_id(env_id or target_name)
+        options = CreateOptions(target_name, env_id, shares, network, False, None, user_namespace,
+                                devices, False, False, ipc, share_label_policy)
         with self._creation_lock():
-            spec, target, relationship, _ = self._prepare_create_locked(
-                target_name, env_id, shares, network, False, None, user_namespace,
-                devices, False, False, ipc, share_label_policy)
+            spec, target, relationship, _ = self._prepare_create_locked(options)
             # A partial previous registration needs separate reconciliation;
             # this entry never overwrites an existing record or inventory.
             if (os.path.lexists(self.store.path(env_id))
@@ -305,79 +356,62 @@ class EnvironmentService:
             return self._finish_create(spec, target_name, target, relationship, None,
                                        expected_container_id=expected_container_id)
 
-    def _prepare_create_locked(self, target_name: str, env_id: str, shares: list[str],
-                               network: str, desktop: bool, session: dict | None,
-                               user_namespace: str, devices: list[str] | None,
-                               portals: bool | None, gpu: bool, ipc: str | None,
-                               share_label_policy: str, *, cuda_device: str | None = None):
-        target = self._target(target_name)
-        resolve_target_contract(target_name, target)
-        host_relationship = require_relationship(self.compatibility_plan(target_name))
-        if self.store.exists(env_id):
-            raise UnifierError(f"environment {env_id} already exists")
-        self._require_unique_target(target_name)
-        if network not in {"none", "pasta"}:
-            raise UnifierError("environment network must be none or pasta")
-        if user_namespace not in {"rootless-default", "keep-id"}:
-            raise UnifierError("user namespace must be rootless-default or keep-id")
-        share_label_policy = validate_share_label_policy(share_label_policy)
-        if session is not None and not desktop:
-            raise UnifierError("a session snapshot requires --desktop")
-        if (portals or gpu) and not desktop:
-            raise UnifierError("automatic GPU selection and desktop portals require --desktop")
+    @staticmethod
+    def _resolve_create_devices(options: CreateOptions):
         cuda = None
-        if cuda_device is not None:
-            if desktop or devices or ipc == "host" or user_namespace != "rootless-default":
+        if options.cuda_device is not None:
+            if (options.desktop or options.devices or options.ipc == "host"
+                    or options.user_namespace != "rootless-default"):
                 raise UnifierError("CUDA requires a headless rootless-default environment with private IPC and no other device requests")
             from unifier.cuda_device import resolve_cuda_device
-            cuda = resolve_cuda_device(cuda_device)
-        for device in devices or []:
+            cuda = resolve_cuda_device(options.cuda_device)
+        for device in options.devices or []:
             # Render nodes support offscreen graphics/compute without exposing
             # the host's display, audio, IPC or portal session. Primary DRM
             # nodes and cameras retain their existing desktop boundary.
-            if not desktop and re.fullmatch(r"/dev/(video[0-9]+|dri/card[0-9]+)", device):
+            if not options.desktop and re.fullmatch(r"/dev/(video[0-9]+|dri/card[0-9]+)", device):
                 raise UnifierError("camera and primary DRM devices require --desktop")
             if not re.fullmatch(r"(/dev/video[0-9]+|/dev/dri/(card|renderD)[0-9]+)", device) or not (
                 os.path.exists(device) and stat.S_ISCHR(os.stat(device).st_mode)
             ):
                 raise UnifierError("device must be an existing /dev/videoN camera or /dev/dri device")
-        effective_devices = list(devices or [])
-        if gpu:
+        effective_devices = list(options.devices or [])
+        if options.gpu:
             dri_path = Path("/dev/dri")
             if dri_path.exists():
                 for p in sorted(dri_path.iterdir()):
                     if (p.name.startswith("renderD") or p.name.startswith("card")) and stat.S_ISCHR(p.stat().st_mode):
-                        s = str(p)
-                        if s not in effective_devices:
-                            effective_devices.append(s)
-        env_id = validate_env_id(env_id or target_name)
-        desktop_session = None
-        session_mounts = ()
-        selinux_label = "default"
-        if desktop:
-            desktop_session = validate_desktop_session(session or discover_session())
-            if portals:
-                directory = self.root.resolve() / '.lab/desktop' / env_id
-                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-                directory.chmod(0o700)
-                inside = PORTAL_GUEST
-                # The private directory contains only this app bridge and a copy
-                # of X authentication, never the host's whole runtime directory.
-                desktop_session['mounts'] = [m for m in desktop_session['mounts']
-                                            if m['container'] != '/tmp/ml-xauthority']
-                desktop_session['mounts'].append({'host': str(directory), 'container': inside, 'options': ''})
-                desktop_session['env'].update(DBUS_SESSION_BUS_ADDRESS=f'unix:path={inside}/bus',
-                                               XAUTHORITY=f'{inside}/Xauthority')
-                desktop_session['portal_proxy'] = {'directory': str(directory), 'container': inside}
-            session_mounts = tuple((item["host"], item["container"]) for item in desktop_session["mounts"])
-            selinux_label = desktop_session["selinux_label"]
-        image = self._locked_reference(target_name)
-        mounts = tuple(self._shares(shares))
+                        if str(p) not in effective_devices:
+                            effective_devices.append(str(p))
+        return cuda, effective_devices
+
+    def _prepare_create_desktop_session(self, options: CreateOptions, env_id: str):
+        if not options.desktop:
+            return None, (), "default"
+        desktop_session = validate_desktop_session(options.session or discover_session())
+        if options.portals:
+            directory = self.root.resolve() / '.lab/desktop' / env_id
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            directory.chmod(0o700)
+            inside = PORTAL_GUEST
+            # The private directory contains only this app bridge and a copy
+            # of X authentication, never the host's whole runtime directory.
+            desktop_session['mounts'] = [m for m in desktop_session['mounts']
+                                        if m['container'] != '/tmp/ml-xauthority']
+            desktop_session['mounts'].append({'host': str(directory), 'container': inside, 'options': ''})
+            desktop_session['env'].update(DBUS_SESSION_BUS_ADDRESS=f'unix:path={inside}/bus',
+                                           XAUTHORITY=f'{inside}/Xauthority')
+            desktop_session['portal_proxy'] = {'directory': str(directory), 'container': inside}
+        session_mounts = tuple((item["host"], item["container"]) for item in desktop_session["mounts"])
+        return desktop_session, session_mounts, desktop_session["selinux_label"]
+
+    def _validate_create_mounts(self, env_id: str, desktop_session, portals,
+                                mounts, session_mounts, cuda) -> None:
         if desktop_session is not None and portals is None:
             try:
-                desktop_session["portal_proxy"] = self._prepare_managed_portal_bridge(
-                    env_id, ((host, guest, True, "bind")
-                             for host, guest in (*mounts, *session_mounts)))
+                desktop_session["portal_proxy"] = hardware_manager.prepare_managed_portal_bridge(
+                    self.root, self.uid, env_id,
+                    ((host, guest, True, "bind") for host, guest in (*mounts, *session_mounts)))
             except (OSError, ValueError) as exc:
                 raise UnifierError(f"cannot configure Portal bridge for {env_id}: {exc}") from exc
         if cuda is not None:
@@ -387,23 +421,38 @@ class EnvironmentService:
                    for _, destination in mounts):
                 raise UnifierError("a share overlaps the CUDA driver directory")
         from unifier.file_access_store import AccessStore
-        AccessStore(self.root).check_mounts(
-            [{'host': host, 'container': guest} for host, guest in mounts])
+        AccessStore(self.root).check_mounts([{'host': host, 'container': guest} for host, guest in mounts])
+
+    def _prepare_create_locked(self, options_or_target, *legacy_args, **legacy_kwargs):
+        options = (options_or_target if isinstance(options_or_target, CreateOptions)
+                   else CreateOptions.from_legacy(options_or_target, *legacy_args, **legacy_kwargs))
+        target = self._target(options.target_name)
+        resolve_target_contract(options.target_name, target)
+        host_relationship = require_relationship(self.compatibility_plan(options.target_name))
+        env_id = validate_env_id(options.env_id or options.target_name)
+        if self.store.exists(env_id):
+            raise UnifierError(f"environment {env_id} already exists")
+        self._require_unique_target(options.target_name)
+        if options.network not in {"none", "pasta"}:
+            raise UnifierError("environment network must be none or pasta")
+        if options.user_namespace not in {"rootless-default", "keep-id"}:
+            raise UnifierError("user namespace must be rootless-default or keep-id")
+        share_label_policy = validate_share_label_policy(options.share_label_policy)
+        if options.session is not None and not options.desktop:
+            raise UnifierError("a session snapshot requires --desktop")
+        if (options.portals or options.gpu) and not options.desktop:
+            raise UnifierError("automatic GPU selection and desktop portals require --desktop")
+        cuda, effective_devices = self._resolve_create_devices(options)
+        desktop_session, session_mounts, selinux_label = self._prepare_create_desktop_session(options, env_id)
+        image = self._locked_reference(options.target_name)
+        mounts = tuple(self._shares(options.shares))
+        self._validate_create_mounts(env_id, desktop_session, options.portals, mounts, session_mounts, cuda)
         spec = CreateSpec(
-            name=container_name(self.root, env_id),
-            env_id=env_id,
-            project=project_label(self.root),
-            image=image,
-            mounts=mounts,
-            share_label_policy=share_label_policy,
-            network=network,
-            session_mounts=session_mounts,
-            selinux_label=selinux_label,
-            user_namespace=user_namespace,
-            devices=tuple(effective_devices),
-            ipc=ipc or ("host" if desktop else "private"),
-            cuda=cuda,
-        )
+            name=container_name(self.root, env_id), env_id=env_id, project=project_label(self.root),
+            image=image, mounts=mounts, share_label_policy=share_label_policy,
+            network=options.network, session_mounts=session_mounts, selinux_label=selinux_label,
+            user_namespace=options.user_namespace, devices=tuple(effective_devices),
+            ipc=options.ipc or ("host" if options.desktop else "private"), cuda=cuda)
         return spec, target, host_relationship, desktop_session
 
     def _finish_create(self, spec: CreateSpec, target_name: str, target: dict,
@@ -541,42 +590,9 @@ class EnvironmentService:
 
     def hardware(self, env_id: str, *, evidence=()) -> dict:
         """Describe registered hardware and check its binding without starting it."""
-        from unifier.hardware_report import hardware_report, registered_render_nodes
-
-        record = self.store.load(validate_env_id(env_id))
-        try:
-            expected = binding_for(record)
-            info = self._require_owned(record)
-        except (KeyError, TypeError, UnifierError):
-            return hardware_report(record, evidence=evidence)
-        observed = {**expected, "container_id": info.container_id}
-        observations = []
-        device_errors = {}
-        paths = registered_render_nodes(record["runtime"]) if expected == observed else ()
-        for path in paths:
-            key = "render-node", path
-            try:
-                node = resolve_render_node(path)
-            except FileNotFoundError:
-                device_errors[key] = "device-missing"
-            except (RenderNodeAccessError, PermissionError):
-                device_errors[key] = "device-unreadable"
-            except (OSError, ValueError):
-                device_errors[key] = "device-unobserved"
-            else:
-                try:
-                    identity = render_node_identity(node)
-                    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-                except (OSError, ValueError):
-                    device_errors[key] = "device-unobserved"
-                    continue
-                observations.append({
-                    "kind": "render-node", "selector": path, "boot_id": boot_id,
-                    "device_identity": identity,
-                    "backend": "kernel-drm", "backend_version": os.uname().release,
-                })
-        return hardware_report(record, observed_binding=observed, observations=observations,
-                               evidence=evidence, device_errors=device_errors)
+        return hardware_manager.hardware_status(
+            self, env_id, evidence=evidence,
+            resolve_node=resolve_render_node, node_identity=render_node_identity)
 
     def desktop_integration(self, env_id: str) -> dict:
         from unifier.host_portal import describe_host_portal
@@ -596,6 +612,37 @@ class EnvironmentService:
             "host_portal": describe_host_portal() if desktop else None,
             "client_packages": client_packages(record["target"], CLIENTS),
         }
+
+    def desktop_xwayland(self, env_id: str) -> dict:
+        """Inspect a running desktop environment's XWayland windows without starting it."""
+        from unifier.xwayland_diagnostics import describe_xwayland
+
+        env_id = validate_env_id(env_id)
+        record = self.store.load(env_id)
+        report = {"environment_id": env_id, "windows": []}
+        if not record.get("desktop"):
+            return {**report, "status": "not_desktop"}
+        try:
+            binding = validate_binding(binding_for(record))
+            cid = binding["container_id"]
+            if not re.fullmatch(r"[0-9a-f]{64}", cid):
+                return {**report, "status": "container_unverified"}
+            info = self._require_owned(record)
+        except UnifierError:
+            return {**report, "status": "container_unverified"}
+        if info.container_id != cid:
+            return {**report, "status": "container_unverified"}
+        if not info.running:
+            return {**report, "status": "container_stopped"}
+        if not info.pid or info.pid < 1:
+            return {**report, "status": "identity_unavailable"}
+        observation = describe_xwayland(info.pid, cid)
+        try:
+            if binding_for(self.store.load(env_id)) == binding:
+                return {**report, **observation}
+        except UnifierError:
+            pass
+        return {**report, "status": "container_unverified"}
 
     def install_desktop_clients(self, env_id: str, clients) -> dict:
         if not clients:
@@ -775,200 +822,20 @@ class EnvironmentService:
             self._require_record_binding(record, expected_binding)
         return expected_binding
 
-    def _portal_directory(self, env_id: str) -> Path:
-        return self.root.resolve() / ".lab" / "desktop" / env_id
-
-    def _create_portal_directory(self, directory: Path) -> None:
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-        fd = os.open(self.root.resolve(), flags)
-        try:
-            for component in directory.relative_to(self.root.resolve()).parts:
-                try:
-                    os.mkdir(component, 0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
-                child = os.open(component, flags, dir_fd=fd)
-                os.close(fd)
-                fd = child
-                metadata = os.fstat(fd)
-                if metadata.st_uid != self.uid or metadata.st_mode & 0o022:
-                    raise ValueError("Portal bridge directory must be under host-owned directories")
-        finally:
-            os.close(fd)
-
-    def _resolve_managed_portal_mount(self, record):
-        directory = self._portal_directory(record["id"])
-        settings = record["desktop"]["portal_proxy"]
-        if settings.get("directory") != str(directory) or settings.get("container") != PORTAL_GUEST:
-            raise ValueError("Portal bridge path does not match the registered environment")
-        return resolve_portal_mount(directory, self.uid)
-
-    def _prepare_managed_portal_bridge(self, env_id: str, mounts) -> dict:
-        validate_saved_portal_mounts(mounts)
-        directory = self._portal_directory(env_id)
-        self._create_portal_directory(directory)
-        resolve_portal_mount(directory, self.uid)
-        return {"directory": str(directory), "container": PORTAL_GUEST, "managed_mount": True}
-
-    @staticmethod
-    def _require_portal_bridge_environment(record, info):
-        runtime = record["runtime"]
-        if (not record.get("desktop") or runtime.get("backend") != "podman"
-                or runtime.get("rootless") is not True):
-            raise ValueError("Portal bridge configuration requires a rootless Podman desktop environment")
-        if (not FULL_CID.fullmatch(info.container_id) or info.running or info.pid not in (0, None)
-                or info.status not in STOPPED):
-            raise ValueError("Portal bridge configuration requires a stopped container with a full ID")
-        if info.container_id != runtime.get("container_id"):
-            raise ValueError("container identity differs from the recorded container ID")
-
     def configure_portal_bridge(self, env_id: str, mode: str | None = None) -> bool:
         """Configure the next start of an existing desktop container."""
-        from unifier.on_demand import LaunchGroup
-
-        env_id = validate_env_id(env_id)
-        if mode is None:
-            desktop = self.store.load(env_id).get("desktop") or {}
-            return bool(desktop.get("portal_proxy"))
-        if mode not in ("enable", "disable"):
-            raise UnifierError(f"unknown Portal bridge mode: {mode}")
-        group = LaunchGroup(self, env_id)
-        with (management_lock(self.root), group.locked(),
-              self.package_operation_lock(env_id, blocking=False),
-              self._lifecycle_lock(env_id)):
-            state = group.read()
-            if state["leases"] or state["bridge"] is not None:
-                raise UnifierError(f"cannot configure Portal bridge for {env_id} while it has leases or bridge state")
-            assert_no_active_views(self.root, env_id)
-            record = self.store.load(env_id)
-            info = self._require_owned(record)
-            try:
-                self._require_portal_bridge_environment(record, info)
-                desktop = record["desktop"]
-                bridge = desktop.get("portal_proxy")
-                if bridge and bridge.get("managed_mount") is not True:
-                    if mode == "disable":
-                        raise ValueError("the Portal bridge was mounted at creation and cannot be removed in place")
-                    return True
-                if mode == "enable":
-                    if bridge:
-                        mount = self._resolve_managed_portal_mount(record)
-                        validate_saved_portal_mounts(info.mounts, mount.path)
-                        return True
-                    desktop["portal_proxy"] = self._prepare_managed_portal_bridge(env_id, info.mounts)
-                elif bridge:
-                    apps = [launch["id"] for launch in self.store.launches_for(env_id)
-                            if launch["env"].get(MODE_KEY) in PORTAL_MODES]
-                    if apps:
-                        raise ValueError(
-                            "reset the following applications with app file-chooser APP native first: "
-                            + ", ".join(apps))
-                    del desktop["portal_proxy"]
-                else:
-                    return False
-            except (OSError, ValueError) as exc:
-                raise UnifierError(f"cannot configure Portal bridge for {env_id}: {exc}") from exc
-            record["updated_at"] = self.clock()
-            self.store.save(record, None)
-        return mode == "enable"
+        return hardware_manager.configure_portal_bridge(self, env_id, mode)
 
     def configure_render_node(self, env_id: str, path: str | None) -> str | None:
         """Record one optional DRM render bind for a stopped desktop environment."""
-        from unifier.on_demand import LaunchGroup
-
-        env_id = validate_env_id(env_id)
-        group = LaunchGroup(self, env_id)
-        with (group.locked(),
-              self.package_operation_lock(env_id, blocking=False),
-              self._lifecycle_lock(env_id)):
-            if group.read()["leases"]:
-                raise UnifierError(f"cannot configure render node for {env_id} while it has active leases")
-            assert_no_active_views(self.root, env_id)
-            record = self.store.load(env_id)
-            runtime = record["runtime"]
-            info = self._require_owned(record)
-            try:
-                self._require_render_node_environment(record, info)
-                current = runtime.get("render_node")
-                selection = None
-                if path is not None:
-                    selection = render_node_identity(resolve_render_node(path))
-                    validate_saved_mounts(info.mounts, current if current == path else None)
-                elif current is not None:
-                    validate_saved_mounts(info.mounts, current)
-            except (OSError, ValueError) as exc:
-                raise UnifierError(f"cannot configure render node for {env_id}: {exc}") from exc
-            if current != path or selection != runtime.get("render_node_identity"):
-                if path is None:
-                    runtime.pop("render_node", None)
-                    runtime.pop("render_node_identity", None)
-                else:
-                    runtime["render_node"] = path
-                    runtime["render_node_identity"] = selection
-                record["updated_at"] = self.clock()
-                self.store.save(record, None)
-        return path
+        return hardware_manager.configure_render_node(
+            self, env_id, path,
+            resolve_node=resolve_render_node, node_identity=render_node_identity)
 
     def configure_camera(self, env_id: str, path: str | None) -> str | None:
         """Select or clear one camera for all apps in a stopped desktop guest."""
-        from unifier.on_demand import LaunchGroup
-
-        env_id = validate_env_id(env_id)
-        group = LaunchGroup(self, env_id)
-        with (management_lock(self.root), group.locked(),
-              self.package_operation_lock(env_id, blocking=False), self._lifecycle_lock(env_id)):
-            state = group.read()
-            if state["leases"] or state["bridge"] is not None:
-                raise UnifierError(f"cannot configure camera for {env_id} while it has leases or bridge state")
-            assert_no_active_views(self.root, env_id)
-            record = self.store.load(env_id)
-            runtime = record["runtime"]
-            info = self._require_owned(record)
-            current = runtime.get("camera")
-            try:
-                self._require_camera_environment(record, info)
-                validate_saved_camera_mounts(info.mounts, (current or {}).get("path"))
-                selection = resolve_camera(path).selection if path is not None else None
-            except (OSError, ValueError) as exc:
-                raise UnifierError(f"cannot configure camera for {env_id}: {exc}") from exc
-            if path is None:
-                if current is None:
-                    return None
-                del runtime["camera"]
-            else:
-                candidate = {"path": path, "selection": selection}
-                if candidate == current:
-                    return path
-                runtime["camera"] = candidate
-            record["updated_at"] = self.clock()
-            self.store.save(record, None)
-        return path
-
-    @staticmethod
-    def _require_camera_environment(record, info):
-        runtime = record["runtime"]
-        if (not record.get("desktop") or runtime.get("backend") != "podman"
-                or runtime.get("rootless") is not True or runtime.get("cuda")):
-            raise ValueError("camera configuration requires a rootless Podman desktop environment")
-        if (not FULL_CID.fullmatch(info.container_id) or info.running or info.pid not in (0, None)
-                or info.status not in STOPPED or info.bind_mounts is None):
-            raise ValueError("camera configuration requires a stopped container with a full ID and known mounts")
-        if info.container_id != runtime.get("container_id"):
-            raise ValueError("container identity differs from the recorded container ID")
-        require_no_native_camera(info)
-
-    @staticmethod
-    def _require_render_node_environment(record, info):
-        runtime = record["runtime"]
-        if (not record.get("desktop") or runtime.get("backend") != "podman"
-                or runtime.get("rootless") is not True):
-            raise ValueError("render-node configuration requires a rootless Podman desktop environment")
-        require_stopped(info)
-        if info.container_id != runtime.get("container_id"):
-            raise ValueError("container identity differs from the recorded container ID")
-        if runtime.get("devices") or runtime.get("cuda"):
-            raise ValueError("container already has devices configured at creation")
-        require_no_native_drm(info)
+        return hardware_manager.configure_camera(
+            self, env_id, path, camera_resolver=resolve_camera)
 
     def start(self, env_id: str, *, expected_binding: dict | None = None,
               expected_app: dict | None = None) -> dict:
@@ -1011,7 +878,7 @@ class EnvironmentService:
                     wayland = plan_refresh(record.get("desktop"), mounts=info.mounts, uid=self.uid)
                     options = {"wayland": wayland} if wayland is not None else {}
                     if "render_node" in runtime:
-                        self._require_render_node_environment(record, info)
+                        hardware_manager.require_render_node_environment(record, info)
                         render_node = resolve_render_node(runtime["render_node"])
                         if ("render_node_identity" in runtime
                                 and render_node_identity(render_node) != runtime["render_node_identity"]):
@@ -1021,12 +888,12 @@ class EnvironmentService:
                         options["render_node"] = render_node
                     bridge = (record.get("desktop") or {}).get("portal_proxy") or {}
                     if bridge.get("managed_mount") is True:
-                        self._require_portal_bridge_environment(record, info)
-                        portal_mount = self._resolve_managed_portal_mount(record)
+                        hardware_manager.require_portal_bridge_environment(record, info)
+                        portal_mount = self.resolve_managed_portal_mount(record)
                         validate_saved_portal_mounts(info.mounts, portal_mount.path)
                         options["portal_mount"] = portal_mount
                     if "camera" in runtime:
-                        self._require_camera_environment(record, info)
+                        hardware_manager.require_camera_environment(record, info)
                         selection = runtime["camera"]
                         camera = resolve_camera(selection["path"])
                         if camera.selection != selection["selection"]:
@@ -1130,14 +997,9 @@ class EnvironmentService:
             self.runtime.remove(name, project=runtime["project"], env_id=record["id"])
             self.store.delete(record["id"])
 
-    def add_app(self, env_id: str, app_id: str, executable: str, argv: list[str], *,
-                workdir: str | None = None, env_overlay: dict | None = None,
-                as_host_user: bool = False, on_demand: bool = False,
-                exit_policy: str = 'wait',
-                package_origin: dict | None = None,
-                desktop_required: bool = True,
-                alias: str | None = None) -> dict:
-        self._validate_app_exit_policy(exit_policy, on_demand)
+    def _validate_app_spec(self, app_id: str, alias: str | None, env_id: str,
+                           executable: str, argv: list[str], package_origin: dict | None,
+                           desktop_required: bool) -> tuple[str, str | None, dict, dict, dict | None, str]:
         app_id = validate_app_id(app_id)
         if alias is not None:
             alias = validate_app_id(alias)
@@ -1162,7 +1024,11 @@ class EnvironmentService:
             raise UnifierError("argv must start with the executable")
         if any(not isinstance(item, str) or item == "" for item in argv):
             raise UnifierError("argv must be a non-empty list of non-empty strings")
-        workdir = self._shared_workdir(record, workdir)
+        return app_id, alias, record, binding, desktop, executable
+
+    def _build_app_env_and_user(self, record: dict, desktop: dict | None, executable: str,
+                                env_overlay: dict | None, *, as_host_user: bool,
+                                on_demand: bool, desktop_required: bool) -> tuple[dict, str | None]:
         env = dict((desktop or {}).get("env") or {})
         for key, value in (env_overlay or {}).items():
             if not ENV_KEY.fullmatch(key) or not isinstance(value, str) or value == "" or "\n" in value:
@@ -1182,6 +1048,10 @@ class EnvironmentService:
             except KeyError:
                 username = f"multilinux-{self.uid}"
             env.update(HOME=home, USER=username, LOGNAME=username)
+        return env, user
+
+    def _prepare_guest_app_runtime(self, record: dict, desktop: dict | None,
+                                   executable: str, user: str | None, env: dict) -> None:
         was_running = self._ensure_running(record["id"])
         try:
             if user is not None:
@@ -1207,6 +1077,22 @@ class EnvironmentService:
             if not was_running:
                 with contextlib.suppress(Exception):
                     self.stop(record["id"])
+
+    def add_app(self, env_id: str, app_id: str, executable: str, argv: list[str], *,
+                workdir: str | None = None, env_overlay: dict | None = None,
+                as_host_user: bool = False, on_demand: bool = False,
+                exit_policy: str = 'wait',
+                package_origin: dict | None = None,
+                desktop_required: bool = True,
+                alias: str | None = None) -> dict:
+        self._validate_app_exit_policy(exit_policy, on_demand)
+        app_id, alias, record, binding, desktop, executable = self._validate_app_spec(
+            app_id, alias, env_id, executable, argv, package_origin, desktop_required)
+        workdir = self._shared_workdir(record, workdir)
+        env, user = self._build_app_env_and_user(
+            record, desktop, executable, env_overlay,
+            as_host_user=as_host_user, on_demand=on_demand, desktop_required=desktop_required)
+        self._prepare_guest_app_runtime(record, desktop, executable, user, env)
         record = self.store.load(record["id"])
         launch = {
             "schema_version": 2,
@@ -1525,7 +1411,7 @@ class EnvironmentService:
         options = {}
         if bridge.get("managed_mount") is True and launch["env"].get(MODE_KEY) in PORTAL_MODES:
             try:
-                mount = self._resolve_managed_portal_mount(record)
+                mount = self.resolve_managed_portal_mount(record)
                 verify_active_portal_mount(info.pid, mount)
             except (OSError, ValueError) as exc:
                 raise UnifierError(f"cannot verify the active Portal bridge for {record['id']}: {exc}") from exc
@@ -1688,13 +1574,7 @@ class EnvironmentService:
         """
         name = validate_package_name(package)
         record = self.store.load(validate_env_id(env_id))
-        argv = {
-            "debian13": ["dpkg-query", "-L", name],
-            "fedora44": ["rpm", "-ql", name],
-            "arch": ["pacman", "-Ql", name],
-        }.get(record["target"])
-        if argv is None:
-            raise UnifierError(f"no package-file query for target {record['target']}")
+        argv = driver_for(record).package_files(name)
         result = self._capture_discovery(record["id"], argv)
         if result.returncode != 0:
             return {
@@ -1715,11 +1595,7 @@ class EnvironmentService:
             try:
                 record = self.store.load(env_id)
                 incoming = self._stage_local(record, local)
-                argv = {
-                    "debian13": ["dpkg-deb", "-f", incoming, "Package"],
-                    "fedora44": ["rpm", "-qp", "--qf", "%{NAME}\\n", incoming],
-                    "arch": ["pacman", "-Qp", incoming],
-                }[record["target"]]
+                argv = driver_for(record).local_name(incoming)
                 result = self._exec_record(record, argv, timeout=60, native=True)
                 if result.returncode:
                     raise UnifierError(
@@ -1939,11 +1815,47 @@ class EnvironmentService:
             latest.update(package_inventory_status=status, package_recovery_required=required)
             self.store.save(latest, None)
 
+    def _package_host(self) -> PackageHost:
+        return PackageHost(
+            root=self.root,
+            store=self.store,
+            runtime=self.runtime,
+            clock=self.clock,
+            log=self.log,
+            host_observer=self.host_observer,
+            start=self.start,
+            stop=self.stop,
+            package_operation_lock=self.package_operation_lock,
+            lifecycle_lock=self._lifecycle_lock,
+            require_host_compatibility=self._require_host_compatibility,
+            package_container_ref=self._package_container_ref,
+            require_owned=self._require_owned,
+            require_record_binding=self._require_record_binding,
+            ensure_running=self._ensure_running,
+            exec_record=self._exec_record,
+            run_native=self._run_native,
+            read_inventory_record=self._read_inventory_record,
+            probe_inventory=self._probe_inventory,
+            commit_inventory=self._commit_inventory,
+            verify=self._verify,
+            finalize_package_transaction=self._finalize_package_transaction,
+            finish_isolation=self._finish_isolation,
+            audit_package_database=self._audit_package_database,
+            native_package_journal=self._native_package_journal,
+            pending_package_transactions=self._pending_package_transactions,
+            save_package_recovery_state=self._save_package_recovery_state,
+            other_fingerprints=self._other_fingerprints,
+            application_python_ready=self._application_python_ready,
+            desktop_fonts_ready=self._desktop_fonts_ready,
+            stage_local=self._stage_local,
+            mark_keyring=self._mark_keyring,
+        )
+
     def _audit_package_database(self, record: dict, txn: dict) -> None:
-        package_recovery.audit_package_database(self, record, txn)
+        package_recovery.audit_package_database(self._package_host(), record, txn)
 
     def _native_package_journal(self, record, action, audit):
-        return package_recovery.native_package_journal(self, record, action, audit)
+        return package_recovery.native_package_journal(self._package_host(), record, action, audit)
 
     def recover_packages(self, env_id: str, *, maintenance_receipt: dict | None = None) -> dict:
         """Reconcile a stopped execution, without silently re-running scripts."""
@@ -1966,13 +1878,10 @@ class EnvironmentService:
                     return {'environment_id': env_id, **result}
 
     def _recover_packages_locked(self, env_id: str, maintenance_receipt=None) -> dict:
-        return package_recovery.recover_locked(self, env_id, maintenance_receipt)
+        return package_recovery.recover_locked(self._package_host(), env_id, maintenance_receipt)
 
-    def _package_transaction(self, env_id: str, operation: str, packages: list[str], *,
-                             use_argv=None, local_file: str | None = None,
-                             interactive=False, stream=False, repair_dependencies=False,
-                             libraries=(), dependency_input=None, application_runtime=False,
-                             desktop_clients=()) -> dict:
+    def _package_transaction(self, env_id: str, operation: str, packages: list[str],
+                             **options) -> dict:
         """Serialize the complete isolation window, then the native DB writer.
 
         Order: management -> environment package -> lifecycle. Neither the
@@ -1982,33 +1891,24 @@ class EnvironmentService:
         """
         env_id = validate_env_id(env_id)
         self.store.load(env_id)
+        request = PackageRequest(
+            env_id=env_id, operation=operation, packages=tuple(packages), **options)
         with self.package_coordination_lock():
             with self.package_operation_lock(env_id):
                 self._require_recovered_packages(env_id)
-                return self._package_transaction_locked(
-                    env_id, operation, packages, use_argv=use_argv,
-                    local_file=local_file, interactive=interactive, stream=stream,
-                    repair_dependencies=repair_dependencies, libraries=libraries,
-                    dependency_input=dependency_input, application_runtime=application_runtime,
-                    desktop_clients=desktop_clients)
+                return self._package_transaction_locked(request)
 
-    def _package_transaction_locked(self, env_id: str, operation: str,
-                                    packages: list[str], *,
-                                    use_argv=None,
-                                    local_file: str | None = None, interactive=False,
-                                    stream=False, repair_dependencies=False, libraries=(),
-                                    dependency_input=None, application_runtime=False,
-                                    desktop_clients=()) -> dict:
-        return package_transaction.run_locked(
-            self, env_id, operation, packages, use_argv=use_argv, local_file=local_file,
-            interactive=interactive, stream=stream, repair_dependencies=repair_dependencies,
-            libraries=libraries, dependency_input=dependency_input,
-            application_runtime=application_runtime, desktop_clients=desktop_clients)
+    def _package_transaction_locked(self, request_or_env_id, operation: str = "",
+                                    packages=(), **options) -> dict:
+        request = (request_or_env_id if isinstance(request_or_env_id, PackageRequest)
+                   else PackageRequest(env_id=request_or_env_id, operation=operation,
+                                       packages=tuple(packages), **options))
+        return package_transaction.run_locked(self._package_host(), request)
 
     def _finalize_package_transaction(self, record, txn, inventory_text,
                                       was_running, other_before, host_before):
         package_transaction.finalize(
-            self, record, txn, inventory_text, was_running, other_before, host_before)
+            self._package_host(), record, txn, inventory_text, was_running, other_before, host_before)
 
     def _application_python_ready(self, record: dict) -> bool:
         result = self._exec_record(
@@ -2044,7 +1944,7 @@ class EnvironmentService:
         return container_path
 
     def _run_native(self, record: dict, txn: dict, steps: list[tuple[list[str], int]]) -> None:
-        package_transaction.run_native(self, record, txn, steps)
+        package_transaction.run_native(self._package_host(), record, txn, steps)
 
     def _verify(self, record: dict, operation: str, names: list[str], use_argv: list[str],
                 inventory_text: str, txn: dict) -> dict:

@@ -1,6 +1,6 @@
 """Prepared-target catalog and the upgrade/replace decision.
 
-Debian 13, Fedora 44 and Arch are the runnable targets. A later system is
+Debian 13, Fedora 44, Arch and openSUSE Leap 16.1 are runnable targets. A later system is
 described with the same fields — family, C library, layout, package driver,
 package format, runtime and update policy — and is refused at create time
 until a driver for that policy exists.
@@ -24,7 +24,7 @@ CONTRACT_FIELDS = (
     "update_policy",
 )
 
-# The prepared experiment. These values are fixed for the three locked images.
+# The prepared experiment. These values are fixed for the locked images.
 # tools/lab.py checks config/targets.toml against this table.
 PREPARED = {
     "debian13": {
@@ -54,6 +54,20 @@ PREPARED = {
         "runtime_backend": "podman-rootless",
         "update_policy": "full-system-upgrade",
     },
+    "opensuse-leap161": {
+        "family": "suse",
+        "libc": "glibc",
+        "layout": "fhs",
+        "package_driver": "zypper",
+        "package_format": "rpm",
+        "runtime_backend": "podman-rootless",
+        "update_policy": "versioned-release",
+    },
+}
+
+TARGET_OS_IDS = {
+    "debian13": "debian", "fedora44": "fedora", "arch": "arch",
+    "opensuse-leap161": "opensuse-leap",
 }
 
 LIBC = {"glibc", "musl", "bionic"}
@@ -72,7 +86,7 @@ UPDATE_POLICIES = {
     "image-replace": "replace",
 }
 IMPLEMENTED_UPDATE = {"versioned-release", "full-system-upgrade"}
-IMPLEMENTED_DRIVERS = {"apt", "dnf", "pacman"}
+IMPLEMENTED_DRIVERS = {"apt", "dnf", "pacman", "zypper"}
 
 REPLACE_FIELDS = (
     "target",

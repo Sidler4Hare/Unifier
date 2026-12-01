@@ -119,6 +119,9 @@ class Context:
         self.language()
         return self._language
 
+    def reset_language(self) -> None:
+        self._language = None
+
     def t(self, key: str, **values) -> str:
         return i18n.translate(self.language(), key, **values)
 
@@ -514,7 +517,7 @@ def _validate_new_record(ctx: Context, service, target: str, env_id: str,
                                      detail="container id changed"))
     info = service.runtime.inspect(name)
     if (info is None or info.container_id != cid
-            or not service._matches(info, record)):
+            or not service.matches_container(info, record)):
         raise UnifierError(ctx.t("target.record_mismatch", target=target,
                                      detail="container UUID/CID does not match the record"))
     return record
@@ -550,7 +553,7 @@ def _validate_adopted(ctx: Context, target: str, item: dict, service) -> dict:
                                      detail="container id changed"))
     info = service.runtime.inspect(runtime.get("container_name"))
     if (info is None or info.container_id != cid
-            or not service._matches(info, record)):
+            or not service.matches_container(info, record)):
         raise UnifierError(ctx.t("adopt.stale", target=target,
                                      detail="runtime container identity changed"))
     return record
@@ -1160,9 +1163,9 @@ def cmd_path(ctx: Context, argv: list[str]) -> int:
 def _guest_list_running(ctx: Context, service, env_id: str, target: str,
                         guest_path: str) -> dict:
     record = service.store.load(env_id)
-    service._require_host_compatibility(record)
+    service.require_host_compatibility(record)
     runtime = service.runtime
-    info = service._require_owned(record)
+    info = service.require_owned(record)
     if not info.running:
         raise UnifierError(ctx.t("ls.stopped", target=target, path=guest_path))
     result = runtime.exec(
@@ -1750,7 +1753,7 @@ def cmd_language(ctx: Context, argv: list[str]) -> int:
             i18n.save_preference(ctx.root, "en")
         else:
             raise UnifierError(ctx.t("language.invalid"))
-        ctx._language = None
+        ctx.reset_language()
     info = ctx.language_info()
     if args.json:
         _emit(ctx, {"schema_version": 1, "language": info["language"],

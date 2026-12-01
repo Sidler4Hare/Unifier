@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unifier"
+dynamic = ["version"]
+description = "Cross-distribution Linux application environments on rootless Podman with host authority over user data."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+unifier = "unifier.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "unifier.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["unifier*", "multilinux*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+src = ["src", "tools", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/multilinux/*.py" = ["F401", "F403"]

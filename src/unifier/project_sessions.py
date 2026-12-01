@@ -28,7 +28,7 @@ import tempfile
 import time
 import uuid
 
-from unifier import __version__
+from unifier import __version__, schema
 from unifier.desktop_launch import integration_collection, validate_launcher
 from unifier.errors import UnifierError
 from unifier.record_ids import validate_uuid
@@ -125,25 +125,19 @@ def capture_env(keys: list[str]) -> dict[str, str]:
     return values
 
 
-def validate_session_record(record) -> dict:
-    if not isinstance(record, dict):
-        raise UnifierError("project session record must be a JSON object")
+def _validate_session_identity(record: dict) -> None:
     version = record.get("schema_version")
-    if isinstance(version, bool) or not isinstance(version, int) or version != SCHEMA_VERSION:
-        raise UnifierError(f"project session schema_version {version!r} is not supported")
-    _canonical_uuid(record.get("session_uuid"), "session_uuid")
-    _canonical_uuid(record.get("project_uuid"), "project_uuid")
-    _canonical_uuid(record.get("root_uuid"), "root_uuid")
+    schema.check_schema_version(
+        version, max_version=SCHEMA_VERSION, exact=True,
+        type_message=f"project session schema_version {version!r} is not supported",
+        range_message=f"project session schema_version {version!r} is not supported")
+    for key in ("session_uuid", "project_uuid", "root_uuid"):
+        _canonical_uuid(record.get(key), key)
     for key in ("root_dev", "root_ino", "cwd_dev", "cwd_ino"):
-        value = record.get(key)
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise UnifierError(f"project session {key} must be an integer")
+        schema.require_int(record, key, f"project session {key}")
     for key in ("environment_id", "cwd", "scope_sha256", "created_at", "updated_at"):
-        value = record.get(key)
-        if not isinstance(value, str) or not value:
-            raise UnifierError(f"project session {key} must be a non-empty string")
-    if not record["cwd"].startswith("/") or "\x00" in record["cwd"] or "\n" in record["cwd"]:
-        raise UnifierError("project session cwd must be an absolute path")
+        schema.require_str(record, key, f"project session {key}")
+    schema.require_abs_path(record["cwd"], "project session cwd must be an absolute path")
     binding = record.get("environment_binding")
     validate_binding(binding)
     if binding["environment_id"] != record["environment_id"]:
@@ -151,6 +145,9 @@ def validate_session_record(record) -> dict:
     for key in ("environment_uuid", "generation", "container_id"):
         if record.get(key) != binding[key]:
             raise UnifierError(f"project session {key} disagrees with its binding")
+
+
+def _validate_session_command(record: dict) -> None:
     argv = record.get("argv")
     if not isinstance(argv, list) or not argv or any(
             not isinstance(item, str) or item == "" or "\x00" in item for item in argv):
@@ -161,32 +158,29 @@ def validate_session_record(record) -> dict:
     state = record.get("state")
     if state not in SESSION_STATES:
         raise UnifierError(f"unknown project session state: {state!r}")
-    if not isinstance(record.get("access_scope"), dict):
-        raise UnifierError("project session access_scope must be an object")
+    schema.require_dict(record.get("access_scope"), "project session access_scope must be an object")
     if not isinstance(record.get("tty"), bool):
         raise UnifierError("project session tty must be a boolean")
     if not isinstance(record.get("mode"), str) or record["mode"] not in {"run", "shell"}:
         raise UnifierError("project session mode must be run or shell")
     session_user = record.get("session_user")
     if not isinstance(session_user, str) or not SESSION_USER_RE.fullmatch(session_user):
-        raise UnifierError(
-            "project session session_user must be a numeric uid:gid identity")
-    integration_uuid = record.get("integration_uuid")
-    if integration_uuid is not None:
-        _canonical_uuid(integration_uuid, "integration_uuid")
+        raise UnifierError("project session session_user must be a numeric uid:gid identity")
+    if record.get("integration_uuid") is not None:
+        _canonical_uuid(record["integration_uuid"], "integration_uuid")
+
+
+def _validate_session_runtime_fields(record: dict) -> None:
     signals = record.get("signals")
     if not isinstance(signals, list) or any(
-            isinstance(item, bool) or not isinstance(item, int) or item <= 0
-            for item in signals):
+            isinstance(item, bool) or not isinstance(item, int) or item <= 0 for item in signals):
         raise UnifierError("project session signals must be a list of positive integers")
     for key in ("worker_pid", "worker_stamp", "child_pid", "child_stamp",
                 "exit_code", "guest_pid", "guest_start", "guest_pgrp", "guest_sid"):
-        value = record.get(key)
-        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
-            raise UnifierError(f"project session {key} must be an integer or null")
-    token = record.get("lease_token")
-    if token is not None and (not isinstance(token, str) or not token):
-        raise UnifierError("project session lease_token must be a string or null")
+        schema.opt_int(record, key, message=f"project session {key} must be an integer or null")
+    schema.opt_str(
+        record, "lease_token", allow_empty=False, allow_none=True,
+        message="project session lease_token must be a string or null")
     guest_token = record.get("guest_token")
     if guest_token is not None and (
             not isinstance(guest_token, str) or not guest_token
@@ -195,6 +189,13 @@ def validate_session_record(record) -> dict:
     guest_state = record.get("guest_state")
     if guest_state is not None and guest_state not in {"alive", "gone", "unknown", "unsupported"}:
         raise UnifierError(f"unknown project session guest_state: {guest_state!r}")
+
+
+def validate_session_record(record) -> dict:
+    schema.require_dict(record, "project session record must be a JSON object")
+    _validate_session_identity(record)
+    _validate_session_command(record)
+    _validate_session_runtime_fields(record)
     return record
 
 
@@ -309,15 +310,15 @@ class ProjectSessions:
         return cwd, observed
 
     def _environment(self, project: dict, root: dict, environment: dict, cwd: str) -> dict:
-        self.service._require_host_compatibility(environment)
+        self.service.require_host_compatibility(environment)
         binding = project.get("environment_binding")
         validate_binding(binding)
         if environment.get("id") != binding["environment_id"]:
             raise UnifierError("project environment binding names another environment")
-        self.service._require_record_binding(environment, binding)
+        self.service.require_record_binding(environment, binding)
         if environment.get("target") != project["toolchain"].get("target"):
             raise UnifierError("project toolchain target no longer matches the environment")
-        info = self.service._require_owned(environment)
+        info = self.service.require_owned(environment)
         if info.container_id != binding["container_id"]:
             raise UnifierError(
                 "environment container instance changed; create a new project session")
@@ -867,6 +868,9 @@ class ProjectSessions:
             "role": info.role,
         }
 
+    def guest_from_record(self, record: dict):
+        return self._guest_from_record(record)
+
     def _guest_from_record(self, record: dict):
         if record.get("guest_pid") is None or record.get("guest_start") is None:
             return None
@@ -1250,7 +1254,7 @@ def assert_environment_not_live(root: Path, env_id: str, service=None) -> None:
                 f"refusing to remove environment {env_id}: project session "
                 f"{record['session_uuid']} has no provable guest termination")
         manager = ProjectSessions(Path(root), service)
-        guest = manager._guest_from_record(record)
+        guest = manager.guest_from_record(record)
         if guest is None:
             raise UnifierError(
                 f"refusing to remove environment {env_id}: project session "

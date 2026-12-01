@@ -173,5 +173,36 @@
   "import_baseline": {
     "outward": [],
     "cyclic": []
+  },
+  "private_access_baseline": {},
+  "complexity_baseline": {
+    "unifier.agent_bridge:AgentBridge:__init__": {"lines": 26, "cc": 3, "args": 10},
+    "unifier.application_install:_register": {"lines": 83, "cc": 24, "args": 11},
+    "unifier.desktop:render_desktop_entry": {"lines": 41, "cc": 21, "args": 12},
+    "unifier.desktop_integrations:DesktopIntegrationManager:install": {"lines": 56, "cc": 8, "args": 12},
+    "unifier.file_operation_publish:_TargetPublish:_resume_before_publish": {"lines": 129, "cc": 26, "args": 2},
+    "unifier.file_operations:FileOperations:_new_record": {"lines": 94, "cc": 7, "args": 13},
+    "unifier.file_routes:FileRoutes:_resolve": {"lines": 125, "cc": 25, "args": 3},
+    "unifier.kdialog_args:parse_args": {"lines": 44, "cc": 31, "args": 1},
+    "unifier.kdialog_portal:guest_paths": {"lines": 32, "cc": 31, "args": 3},
+    "unifier.portal_delivery:SelectionStore:__init__": {"lines": 30, "cc": 6, "args": 10},
+    "unifier.portal_file_bridge:Relay:__init__": {"lines": 32, "cc": 2, "args": 12},
+    "unifier.project_sessions:ProjectSessions:execute": {"lines": 141, "cc": 27, "args": 2},
+    "unifier.projection:ProjectionObjects:_allocate_node": {"lines": 50, "cc": 18, "args": 11},
+    "unifier.projection:ProjectionObjects:_snapshot": {"lines": 101, "cc": 31, "args": 5},
+    "unifier.runtime:PodmanRuntime:exec": {"lines": 7, "cc": 3, "args": 10},
+    "unifier.runtime:PodmanRuntime:package_exec": {"lines": 48, "cc": 5, "args": 10},
+    "unifier.runtime:PodmanRuntime:start_session_exec": {"lines": 78, "cc": 16, "args": 15},
+    "unifier.service:EnvironmentService:__init__": {"lines": 18, "cc": 8, "args": 14},
+    "unifier.service:EnvironmentService:create": {"lines": 29, "cc": 4, "args": 15},
+    "unifier.service:EnvironmentService:resume_create": {"lines": 32, "cc": 13, "args": 10},
+    "unifier.service:EnvironmentService:add_app": {"lines": 42, "cc": 5, "args": 13},
+    "unifier.service:EnvironmentService:export_app": {"lines": 56, "cc": 7, "args": 11},
+    "unifier.shortcuts:_target_runtime_facts": {"lines": 103, "cc": 41, "args": 3},
+    "unifier.shortcuts:_prepare_target": {"lines": 170, "cc": 31, "args": 6},
+    "unifier.shortcuts:build_context": {"lines": 11, "cc": 5, "args": 11},
+    "unifier.view_backend:ViewBackend:__init__": {"lines": 77, "cc": 14, "args": 12},
+    "unifier.view_broker:main": {"lines": 131, "cc": 24, "args": 1},
+    "unifier.zenity_args:parse_args": {"lines": 51, "cc": 40, "args": 1}
   }
 }

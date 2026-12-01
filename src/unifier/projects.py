@@ -16,6 +16,14 @@ from unifier.errors import UnifierError
 from unifier.record_ids import validate_uuid
 from unifier.identity import binding_for, validate_binding
 from unifier.json_records import JsonRecordCollection
+from unifier.schema import (
+    check_choice,
+    check_schema_version,
+    require_abs_path,
+    require_choice,
+    require_dict,
+    require_str,
+)
 
 
 SCHEMA_VERSION = 1
@@ -41,8 +49,7 @@ def _validate_alias(alias) -> str | None:
 def _validate_intent_handlers(value) -> dict:
     if value is None:
         return {}
-    if not isinstance(value, dict):
-        raise UnifierError("project intent_handlers must be an object")
+    require_dict(value, "project intent_handlers must be an object")
     handlers = {}
     for intent, handler_uuid in value.items():
         if intent not in INTENTS:
@@ -62,14 +69,12 @@ def _path_inside(path: str, root: str) -> bool:
 
 def validate_default_save_root(root_record: dict, path: str) -> str:
     """The default save directory must be an existing directory in the root."""
-    if (not isinstance(path, str) or not path.startswith("/")
-            or "\x00" in path or "\n" in path):
-        raise UnifierError("default_save_root must be an absolute host directory")
-    if os.path.normpath(path) != path:
-        raise UnifierError("default_save_root must be a normalized absolute path")
-    locator = root_record.get("locator")
-    if not isinstance(locator, str):
-        raise UnifierError("data root locator is missing")
+    require_abs_path(
+        path, "default_save_root must be an absolute host directory",
+        normalized=True, norm_message="default_save_root must be a normalized absolute path",
+    )
+    locator = require_str(root_record, "locator", allow_empty=True,
+                          message="data root locator is missing")
     try:
         observed = os.stat(locator, follow_symlinks=False)
     except OSError as exc:
@@ -83,33 +88,28 @@ def validate_default_save_root(root_record: dict, path: str) -> str:
 
 
 def validate_project_record(record) -> dict:
-    if not isinstance(record, dict):
-        raise UnifierError("project record must be a JSON object")
-    version = record.get("schema_version")
-    if isinstance(version, bool) or not isinstance(version, int) or version != SCHEMA_VERSION:
-        raise UnifierError(f"project schema_version {version!r} is not supported")
+    require_dict(record, "project record must be a JSON object")
+    check_schema_version(record.get("schema_version"), max_version=SCHEMA_VERSION, label="project", exact=True)
     _canonical_uuid(record.get("project_uuid"), "project_uuid")
     _validate_alias(record.get("alias"))
     _canonical_uuid(record.get("root_uuid"), "root_uuid")
-    path = record.get("default_save_root")
-    if (not isinstance(path, str) or not path.startswith("/")
-            or "\x00" in path or "\n" in path or os.path.normpath(path) != path):
-        raise UnifierError("project default_save_root must be a normalized absolute path")
-    policy = record.get("access_policy")
-    if not isinstance(policy, str):
-        raise UnifierError("project access_policy must be a string")
-    if policy not in ACCESS_POLICIES:
-        raise UnifierError(f"unknown project access policy: {policy!r}")
-    binding = record.get("environment_binding")
-    validate_binding(binding)
+    require_abs_path(
+        record.get("default_save_root"),
+        "project default_save_root must be a normalized absolute path",
+        normalized=True,
+    )
+    require_choice(
+        record, "access_policy", ACCESS_POLICIES, "project access_policy",
+        unknown_message=f"unknown project access policy: {record.get('access_policy')!r}",
+    )
+    validate_binding(record.get("environment_binding"))
     toolchain = record.get("toolchain")
     if not isinstance(toolchain, dict) or toolchain.get("provider") != "environment":
         raise UnifierError("project toolchain must be an environment binding")
-    if not isinstance(toolchain.get("target"), str) or not toolchain["target"]:
-        raise UnifierError("project toolchain target is missing")
+    require_str(toolchain, "target", message="project toolchain target is missing")
     _validate_intent_handlers(record.get("intent_handlers"))
-    if not isinstance(record.get("created_at"), str) or not isinstance(record.get("updated_at"), str):
-        raise UnifierError("project timestamps must be strings")
+    for key in ("created_at", "updated_at"):
+        require_str(record, key, allow_empty=True, message="project timestamps must be strings")
     return record
 
 
@@ -169,14 +169,12 @@ def build_project(root_record: dict, environment_record: dict, *, alias=None,
                   access_policy: str = "read-write",
                   intent_handlers: dict | None = None,
                   timestamp: str) -> dict:
-    if not isinstance(access_policy, str):
-        raise UnifierError("project access_policy must be a string")
-    if access_policy not in ACCESS_POLICIES:
-        raise UnifierError(f"unknown project access policy: {access_policy!r}")
+    check_choice(
+        access_policy, ACCESS_POLICIES, "project access_policy",
+        unknown_message=f"unknown project access policy: {access_policy!r}",
+    )
     binding = binding_for(environment_record)
-    target = environment_record.get("target")
-    if not isinstance(target, str) or not target:
-        raise UnifierError("environment target is missing")
+    target = require_str(environment_record, "target", message="environment target is missing")
     path = default_save_root if default_save_root is not None else root_record["locator"]
     validate_default_save_root(root_record, path)
     return {

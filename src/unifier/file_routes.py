@@ -170,7 +170,7 @@ class FileRoutes:
         record = self.service.store.load(environment_id)
         # Read-only ownership check: the project accepts one concrete instance,
         # and that instance must still match the persisted container id.
-        info = self.service._require_owned(record)
+        info = self.service.require_owned(record)
         from unifier.identity import binding_for
         environment_binding = binding_for(record)
         if info.container_id != environment_binding["container_id"]:
@@ -267,7 +267,7 @@ class FileRoutes:
 
         launch = self.service.show_app(handler["app_id"])
         # Read-only checks of app instance, actual container and binding.
-        self.service._validate_launch_binding(launch)
+        self.service.validate_launch_binding(launch)
         current_binding = launch.get("environment_binding")
         validate_binding(current_binding)
         if handler["app_binding"] != current_binding:
@@ -283,7 +283,7 @@ class FileRoutes:
             raise UnifierError(
                 "project toolchain binding changed; re-register the project")
         environment = self.service.store.load(launch["environment_id"])
-        self.service._require_record_binding(environment, project["environment_binding"])
+        self.service.require_record_binding(environment, project["environment_binding"])
         if environment.get("target") != project["toolchain"].get("target"):
             raise UnifierError("project toolchain target no longer matches the environment")
 

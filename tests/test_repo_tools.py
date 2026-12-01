@@ -9,7 +9,13 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools.repo_contract import load_contract, verify_entrypoints, verify_import_directions
+from tools.repo_contract import (
+    load_contract,
+    verify_complexity_ratchet,
+    verify_entrypoints,
+    verify_import_directions,
+    verify_private_access_ratchet,
+)
 from tools.run_archived_probe import archived_script, replay
 
 
@@ -60,6 +66,30 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertIn("new product import: unifier.internal.helper -> tools.lab", str(error.exception))
         self.assertIn("new product import: unifier.internal.helper -> multilinux.runtime", str(error.exception))
         self.assertIn("new cycle edge: unifier.worker -> unifier.internal.helper", str(error.exception))
+
+    def test_private_access_ratchet_permits_self_and_rejects_new_cross_object_access(self):
+        trees = {
+            "unifier.clean": ast.parse("class C:\n    def f(self, other):\n        return self._ok\n"),
+        }
+        verify_private_access_ratchet(trees, self.contract)
+        trees["unifier.clean"] = ast.parse(
+            "def f(service):\n    return service._secret()\n")
+        with self.assertRaisesRegex(ValueError, r"private access count increased in unifier\.clean: 1 > 0"):
+            verify_private_access_ratchet(trees, self.contract)
+
+    def test_complexity_ratchet_rejects_new_long_complex_or_wide_functions(self):
+        body = "\n".join("    if x:\n        y += 1" for _ in range(32))
+        trees = {
+            "unifier.sample": ast.parse(f"def ok(a, b):\n    return a + b\n"),
+        }
+        verify_complexity_ratchet(trees, self.contract)
+        trees["unifier.sample"] = ast.parse(f"def too_complex(x, y=0):\n{body}\n    return y\n")
+        with self.assertRaisesRegex(ValueError, r"new complexity hotspot unifier\.sample:too_complex"):
+            verify_complexity_ratchet(trees, self.contract)
+        trees["unifier.sample"] = ast.parse(
+            "def too_wide(a, b, c, d, e, f, g, h, i, j):\n    return a\n")
+        with self.assertRaisesRegex(ValueError, r"new complexity hotspot unifier\.sample:too_wide.*args=10"):
+            verify_complexity_ratchet(trees, self.contract)
 
 
 class ArchivedReplayTests(unittest.TestCase):

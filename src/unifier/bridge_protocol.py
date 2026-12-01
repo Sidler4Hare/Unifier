@@ -45,8 +45,7 @@ class BridgeError(UnifierError):
     """A refusal or transport fault the bridge can report as a code + message."""
 
     def __init__(self, code: str, message: str):
-        super().__init__(f"[{code}] {message}")
-        self.code = code
+        super().__init__(f"[{code}] {message}", code=code)
         self.message = message
 
 

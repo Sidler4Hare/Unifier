@@ -77,49 +77,15 @@ AMD_DNF_INSTALL_FROM = AMD_BOOTSTRAP_FROM.with_name('amd-package-install')
 AMD_DNF_INSTALL_RETRY_FROM = AMD_BOOTSTRAP_FROM.with_name('amd-package-install-retry')
 AMD_DNF_REFRESH_FROM = AMD_BOOTSTRAP_FROM.with_name('fedora-metadata-refresh')
 AMD_DNF_REFRESH_METALINK = AMD_DNF_REFRESH_FROM/'metalink/metalink-receipt.json'
-AMD_DNF_INSTALL_RETRY_FAILURE_HASHES = {
-    'result.json': '746fa20487cf747c19e511f7b9714328b63ca3c1c07238fa3991bbb79f214768',
-    'receipt.json': '87e24a8f95cde8782c99beeb28f65f1a6eef4303d31a57974057c670c0ff5c52',
-    'command-result.json': 'e81ab481572e73a7f24be6e6aad9ab81bce06a193f8004e490e42602c03bf816',
-    'cleanup.json': 'd8dd888814065521e1d62ee86462fa1aa8e14b2e5802e92d23a40faf50eb40d3',
-    'rescue.json': 'd8dd888814065521e1d62ee86462fa1aa8e14b2e5802e92d23a40faf50eb40d3',
-    'native-after.json': '454ec14e7d160cabc4a54cb722f96c5660aea03b557d7814fc7a0dc74b921ade',
-    'non-target-before.json': '886f2b384733b36ba37137b6a04ee2ffa2f11533eeea4f20e265227158c68389',
-    'spec.json': '2af4d0ac2725c3461a39b74900160c26ddb22de597144d808487880c030cce17',
-    'amd-guest-memory-after.json': '014785b037fffb3862df837073d28975dc74e37d69f51a1ec67fed9fd53fe5ff',
-    'amd-offline-install-before.json': 'bad9cee004d34c32648f197850964fcc29a381fe927bdeaf22c48a0df4b2a0c2',
-    '01-dnf-main.stdout': '6b9656d567a1f85c425deef006e4d28872103352f82f8a7b12a39283a4f5f867',
-    '02-dnf-repos.stdout': '83e9ed3babfa486262d7f5c5a97e547e8837055ac067fab3433d329e129e18b2',
-    '05-verify-cached-rpms.stdout': '6ac3ee19d36b9d2065b4f8ec535443003a636d1dbfebf2e23019c5477f8949ed',
-    '06-rpm-signatures.stdout': 'ecd4ea391827d2f4bb7ab3743e843bb1c66c83a725af21f784a61efdd4012649',
-    '06-rpm-signatures.stderr': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-    '08-dnf-solver.stdout': 'c24b19e765509427473ec3a9f82f414cebc71d8134ace6947015139bed13a658',
-    '09-rpm-inventory.stdout': '326390ced4ad6fa2379ee2046f89acc1ca96055c338d845d5a106a92e4767238',
-    '10-dnf-package-sizes.stdout': 'd5ae97f405074907f5eb540beaed0f9d1393d2c2228b95e32fb9ebeb78f348fb',
-}
+def _load_historical_hashes():
+    return json.loads((ROOT / 'fixtures/hardware/historical_guard_hashes.json').read_text(encoding='utf-8'))
+
+
+_HISTORICAL_HASHES = _load_historical_hashes()
+AMD_DNF_INSTALL_RETRY_FAILURE_HASHES = _HISTORICAL_HASHES['AMD_DNF_INSTALL_RETRY_FAILURE_HASHES']
 AMD_DNF_INSTALL_TRANSACTION = 'txn124e64406e4c'
 AMD_DNF_INSTALL_UNCHANGED_INVENTORY = '4fbc88c890ab44ee974f34584be338afd98956bdb78224fc6c8c05b0bb722801'
-AMD_DNF_INSTALL_FAILURE_HASHES = {
-    'result.json': '2c1e4ce4599f836160fb0b06e6559df64723050d9f992dde6929e8dc652ab592',
-    'spec.json': '41ef7ab302ec7d1bc91c4e54a95ffdbb7c9f1b0fced81161285e785b42488d9c',
-    'package-transaction.json': 'd67712d5904bec2c3242b0ceb474023be3e4392fa27c488169036a070768cfdb',
-    'receipt.json': '189265b855f4852cdf9c409e5539fd74f04240a6a1d7e7c34d20b6b8b09ec772',
-    'cleanup.json': '887911f841eab6f86e02d8e15db9a4857437deb1bf2d4993b4caa7e242ed6ab7',
-    'command-result.json': 'ea9080dbb82b9b8cbca955d4d3d1f0d9973ba96ecd4583bcd137dda971a5247f',
-    'amd-offline-install-ready.json': '358496e2ba21779f9719484f2488fbdc1c7fc956fc0f86d4bf8e87fc405a6b6d',
-    'amd-offline-install-before.json': 'bad9cee004d34c32648f197850964fcc29a381fe927bdeaf22c48a0df4b2a0c2',
-    '06-rpm-signatures.stdout': 'ecd4ea391827d2f4bb7ab3743e843bb1c66c83a725af21f784a61efdd4012649',
-    '06-rpm-signatures.stderr': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-    '01-dnf-main.stdout': '6b9656d567a1f85c425deef006e4d28872103352f82f8a7b12a39283a4f5f867',
-    '02-dnf-repos.stdout': '4710779104be1403809c83ba4a6ebd4822115c4e22484cfd46460429a923fb42',
-    'native-after.json': '886f2b384733b36ba37137b6a04ee2ffa2f11533eeea4f20e265227158c68389',
-    'rescue.json': '887911f841eab6f86e02d8e15db9a4857437deb1bf2d4993b4caa7e242ed6ab7',
-    'amd-guest-memory-after.json': '40de0db77aa47e9a09fd01bc1f4ede737684a3cbda513aa68c6e8f38aade5786',
-    'admitted-package-step-0.json': 'd848c631de999a1b84bcab1290095dadae6842f1d6860f166bd924d819fb7de1',
-    '05-import-authenticated-rpms.stdout': '6ac3ee19d36b9d2065b4f8ec535443003a636d1dbfebf2e23019c5477f8949ed',
-    '08-dnf-solver.stdout': 'c24b19e765509427473ec3a9f82f414cebc71d8134ace6947015139bed13a658',
-    '10-dnf-package-sizes.stdout': 'd5ae97f405074907f5eb540beaed0f9d1393d2c2228b95e32fb9ebeb78f348fb',
-}
+AMD_DNF_INSTALL_FAILURE_HASHES = _HISTORICAL_HASHES['AMD_DNF_INSTALL_FAILURE_HASHES']
 AMD_DNF_ABORT_FROM = AMD_BOOTSTRAP_FROM.with_name('amd-package-query')
 AMD_DNF_SUCCEEDED_QUERY = AMD_BOOTSTRAP_FROM.with_name('amd-query-memory')
 AMD_DNF_INSTALL_INPUTS = AMD_BOOTSTRAP_FROM.with_name('fedora-install-inputs')
@@ -137,13 +103,7 @@ AMD_DNF_QUERY_SHA256 = '038b6de3dec18502bf3c3fcb649fc54af5d395a94fa6dffd88102e8d
 AMD_DNF_PREFETCH_ORIGINAL = AMD_BOOTSTRAP_FROM.with_name('fedora-package-prefetch')
 AMD_DNF_PREFETCH = AMD_BOOTSTRAP_FROM.with_name('fedora-package-prefetch-continuation')/'result.json'
 AMD_DNF_METALINK = AMD_DNF_PREFETCH_ORIGINAL/'metalink/metalink-receipt.json'
-AMD_DNF_PREFETCH_PREVIOUS_HASHES = {
-    'result.json': '81636e4c6943ae7a986986f49d81d74b4dfa75c2f783e7b000153de8a437f051',
-    'receipt.json': 'f864045c4a2cc76474d1ce62d47b393a539f1ce855f746437dbdbb653de3c46d',
-    'cleanup.json': '64a0bbd622d9b703b563a0f5e5069bee2cd0763f6d0589397df3f996a1a38117',
-    'command-result.json': 'c4a627eb84402602f7a3591c8f34d6dd942f2bdc7540d9c9ca61c6b8adf97b29',
-    'metalink/metalink-receipt.json': '398f8bba7744b7a4cbf56d0160508183b9c259fc306f662bcaf9c7dd7bea30ff',
-}
+AMD_DNF_PREFETCH_PREVIOUS_HASHES = _HISTORICAL_HASHES['AMD_DNF_PREFETCH_PREVIOUS_HASHES']
 AMD_DNF_PREFETCH_TIMEOUT = 'one-shot RPM fetch failed: python3-libs-3.14.10-1.fc44.x86_64.rpm (curl 28)'
 AMD_DNF_PREFETCH_REMAINING = {'python3-libs', 'spirv-tools-libs'}
 AMD_DNF_PREFETCH_EXPIRY = 1794751539
@@ -178,11 +138,7 @@ AMD_DNF_RETRY_COMMAND = [PYTHON, '-B',
                          str(AMD_BOOTSTRAP_FROM.parent/'fedora-query-continuation-inputs/fedora-cache-controller.py'),
                          'query-continuation']
 AMD_DNF_RETRY_CONTROLLER_SHA256 = '22335a8d9e07d2f704b8dee09c39beaefb1d6ffeda1451ba61a47e2323872f52'
-AMD_DNF_LIBRARIES = {
-    'fedora-cache-stage.py': '0b332dfd353ab3da3c495401a44e6a9f242ad435d6968eff2abad25cd7558717',
-    'package-controller.py': 'aaeefc368d336b4d6fd675a3b1bb97cedfbb93ca434b1f6c3626f0220568cc8a',
-    'fedora-cache-controller.py': AMD_DNF_RETRY_CONTROLLER_SHA256,
-}
+AMD_DNF_LIBRARIES = _HISTORICAL_HASHES['AMD_DNF_LIBRARIES']
 AMD_DNF_BINDING = {'environment_id': 'fedora44',
                    'environment_uuid': 'a1e18eb1-72f6-4d99-8178-a4c88cb0e213',
                    'generation': 1, 'container_id': AMD_BOOTSTRAP_CID}

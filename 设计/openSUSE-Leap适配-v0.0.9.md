@@ -1,6 +1,6 @@
 # openSUSE Leap 16.1 适配计划
 
-v0.0.9 计划加入第四个客体，初步范围为 Debian 13、Fedora 44、Arch、openSUSE Leap 16.1，直到 v0.1.0 前维持这四个发行版。适配从 `0.0.7.dev0` 开发基线出发，当前阶段准备目标契约和测试。现有三目标包管理和用户路径收口后，再启用新目标的实机准入。
+v0.0.9 以 [Unifier v0.0.8 正式版](../docs/v0.0.8.md)为开发基线，计划加入第四个客体 openSUSE Leap 16.1。到 v0.1.0 前维持 Debian 13、Fedora 44、Arch 和 Leap 四个客体。v0.0.9 首轮先准备目标契约、包驱动和验收输入。[开工与诊断记录](v0.0.9-开工与切页诊断-2026-11-25.md)
 
 2026-11-15 排期补充：v0.0.7 已发布，接续的 v0.0.8 集中于本机/服务器 CPU 与 Intel、NVIDIA V100、AMD HD 7470 硬件专项，同时交付统一目标目录、设备/能力协议和可复用探针。v0.0.9 在核验后的 v0.0.8 基线上接入 Leap；本文件原候选来源与镜像记录继续保留历史语义。[v0.0.8 准备交接](v0.0.8-硬件专项与v0.0.9准备.md#7-为-v009-准备什么)
 
@@ -8,7 +8,13 @@ v0.0.9 计划加入第四个客体，初步范围为 Debian 13、Fedora 44、Arc
 
 ## 候选镜像和范围
 
-首选 openSUSE 官方 OBS 的普通 Leap 16.1 Base Container，`linux/amd64`，候选 ID 为 `opensuse-leap161`。已从 registry 读取并校验 OCI 索引、amd64 manifest、配置摘要，配置标明 openSUSE Project、Leap 16.1 Base Container，构建版本 `16.1.3.79`，压缩层合计 42,770,728 字节。镜像层尚未获取，产品镜像锁待获准后按同一摘要核验。候选输入见 [独立契约 fixture](../fixtures/opensuse-leap161/target-candidate.toml)与 [OBS 镜像源码](https://build.opensuse.org/package/show/openSUSE:Leap:16.1:Images/opensuse-leap-image?rev=a242da914461a46c641a5808d1e92dbe)。
+首选 openSUSE 官方 OBS 的普通 Leap 16.1 Base Container，`linux/amd64`，候选 ID 为 `opensuse-leap161`。独立契约 fixture 保留 2026-11-12 核过的 `16.1.3.79` 样本。2026-11-25 从官方 registry 重新解析 `16.1`，校验索引、amd64 manifest 和配置摘要，得到构建 `16.1.3.82`，单个压缩层为 42,741,272 字节（约 40.8 MiB）。首测锁定下列引用。11 月 28 日已取回完整镜像，清单、配置、压缩层和解压内容的 SHA-256 均已核对。[候选契约与首测锁](../fixtures/opensuse-leap161/target-candidate.toml) · [OBS 镜像源码](https://build.opensuse.org/package/show/openSUSE:Leap:16.1:Images/opensuse-leap-image?rev=a242da914461a46c641a5808d1e92dbe)
+
+```text
+registry.opensuse.org/opensuse/leap@sha256:241056219dc4cc8b5c5e2b0192a1e6fba12f3df422e0789ea485623d04880f0d
+```
+
+ISO 用于安装 Leap 实体机或虚拟机。Unifier 在 Fedora 44 等异派系宿主上验证 Leap 客体时直接使用上述容器镜像。若后续需要 Leap 宿主，x86_64 离线安装介质约 4.2 GiB，取回后以官方签名和 SHA-512 核对。[官方发布公告](https://news.opensuse.org/2026/11/03/leap-unites-traditional-and-immutable) · [安装介质](https://get.opensuse.org/leap/16.1/) · [SHA-512](https://download.opensuse.org/distribution/leap/16.1/offline/Leap-16.1-offline-installer-x86_64.install.iso.sha512)
 
 首版限定 glibc、FHS、rootless Podman、同 Leap 版本的原地包更新。镜像的 `/etc/os-release`、运行命令、CPU ISA 要求、`C.UTF-8`、RPM 宏与数据库后端均由实际镜像验证。SUSE 派系仍适用同派系禁止规则。Tumbleweed、SLES、SLED 和 immutable Leap 不进入本期客体范围。[Leap 16.1 发行说明](https://doc.opensuse.org/release-notes/x86_64/openSUSE/Leap/16.1/html/release-notes-leap-161/)
 
@@ -16,13 +22,27 @@ v0.0.9 计划加入第四个客体，初步范围为 Debian 13、Fedora 44、Arc
 
 | 工作 | 基线现状和接入要求 |
 |---|---|
-| 目录与准入 | `catalog.py` 已有 zypper 词表，`compatibility.py` 已识别 SUSE 宿主，准备目录仍限定三项。先让离线契约能描述 Leap，保持未知或未实现目标在执行前拒绝。接入时核齐 `tools/lab.py`、`install.py`、`packages.py`、`shortcuts.py` 和同发行版映射中的三目标硬编码，由准备好的目标清单统一驱动。旧三种 ID、数据目录和记录仍按原契约读入。 |
-| 原生包驱动 | 增加 `ZypperDriver`，用 zypper 执行仓库安装、同版本更新、删除和本地 RPM，RPM 原生查询用于版本、文件清单及审计。按固定镜像实测 `--non-interactive` 在全局选项的位置及现有 PTY 入口如何移除它。记录原生退出码、缺包、未知签名、维护脚本、需要重启/重启服务提示，按命令解释信息性退出码。信任只来自已核验的仓库密钥，版本更新使用同发布线的 update 语义。 |
+| 目录与准入 | `catalog.py` 已可描述 zypper，`compatibility.py` 已识别 SUSE 宿主。当前 `PREPARED` 和产品目录只收三目标。接入时核对 `install.load_catalog()` 的目录契约与 `relationship_plan()` 的三目标 ID 映射，从已验证的目标契约读预期发行版身份。原三目标 ID、记录和数据路径继续按既有契约读取。 |
+| 原生包驱动 | 增加 `ZypperDriver`，用 zypper 完成仓库安装、同发布线 `update`、删除和本地 RPM 事务，复用 RPM 的版本和文件查询。无交互命令将 `--non-interactive` 放在子命令前，PTY 入口在对应位置剥离。按子命令保留原始码与实际 RPM 清单。重点核对 104 缺能力或无查询结果、106 跳过仓库、107 脚本失败且包可能已登记、105 信号退出，以及 102/103 的重启或续跑语义。仓库、密钥和本地 RPM 的签名路径分别实测。 |
 | 只读 RPM 库 | 先验证 `rpm --eval` 的数据库路径、后端和锁，以及 libzypp 与 RPM 的并发关系。当前适配器按 dnf 分派，只支持标准路径、有原生锁且已 checkpoint 的 SQLite。格式和锁约定匹配后共用解码器，并用该镜像的 `rpm -qa` 对齐。布局、非空 WAL 或原生锁不满足时明确拒绝，避免阻塞时用旧缓存当作实时清单。 |
-| 文件和安装路由 | 当前 RPM 格式识别可复用。Fedora 与 Leap 都可用时显式选择目标，非交互调用要求 `--target`。在 Fedora/RHEL/SUSE 宿主双击原生 RPM 保持宿主处理，显式选择的跨派系客体仍走自身原生包验证。共用 RPM 查询前，先把包名识别、文件列表和数据库审计中按 Fedora ID 硬编码的分支迁到驱动层。 |
-| 依赖补齐 | 先验证 zypper 的提供者查询、架构筛选、已安装包和文件路径证据。缺少可靠证据时给出明确的未支持结果，保留普通安装与诊断。用受信仓库的缺库与错误架构夹具验收，保持原有 apt、dnf、pacman 行为。 |
+| 文件和安装路由 | 现有 `route_package` 已能从目录返回多个 RPM 候选。Fedora 与 Leap 都可用时显式选择目标，非交互调用要求 `--target`。Fedora、RHEL 和 SUSE 宿主的 RPM 双击仍由宿主处理。包名、文件列表和数据库审计已由驱动选取命令。启用前还需验证安装器在两个可用 RPM 客体间的选择、错误提示和原生签名拒绝。 |
+| 依赖和桌面客户端 | 在固定镜像验证 zypper 提供者查询、架构筛选、已安装包与文件归属，验证受管应用所需的客体 Python 3。GTK、Qt 和 PipeWire 分别确认实际仓库包名及文件，之后接入 `desktop_clients`。缺少查询证据时返回未支持，既有 apt、dnf 和 pacman 行为继续回归。 |
 
-候选阶段先写描述拒绝、驱动 argv、信息性退出码、签名、同派系拒绝、双 RPM 路由和旧记录兼容的离线用例。zypper 的全局选项与退出语义以固定镜像中的帮助及 [上游手册](https://github.com/openSUSE/zypper/blob/master/doc/zypper.8.txt) 双重核对。
+### 2026-11-28 首批实现
+
+固定镜像的 `/etc/os-release` 指向 `/usr/lib/os-release`，其中 `ID=opensuse-leap`、`VERSION_ID=16.1`。RPM 宏指定 NDB，`/usr/lib/sysimage/rpm/` 含 `Packages.db`、`Index.db` 和 `.rpm.lock`。在数据库私有副本上，宿主 RPM 读出 124 条记录，其中 zypper 为 1.14.101、RPM 为 4.20.1。SUSE02 因此需要验证 NDB 的写锁、索引一致性和中断恢复。Fedora 停止态适配器继续只接受已核验的 SQLite 布局。
+
+工作树新增候选 zypper 驱动，覆盖仓库安装、同发布线更新、删除和本地 RPM。Fedora 与 Leap 的包版本、清单、文件归属列表、本地包名和数据库审计共用 RPM 命令。交互执行仅移除 zypper 的全局无交互选项。事务记录保留原始退出码，能区分缺包、仓库跳过和 RPM 脚本出错。命令语义按镜像包版本的上游手册核对，已写入离线用例。镜像内执行、信任链与包事务留给 SUSE01–03；正式目录仍只列三个已准入目标。[驱动实现](../src/unifier/packages.py) · [候选回归](../tests/test_leap_candidate.py) · [zypper 1.14.101 手册](https://github.com/openSUSE/zypper/blob/1.14.101/doc/zypper.8.txt)
+
+本机镜像与回执在 `artifacts/leap161-20261128T212314-nwqZoY/`。`image/` 可由 skopeo 的 `dir:` 传输读取，`base-inventory.tsv` 保存基础镜像的原生包清单。
+
+整仓离线检查运行 1,287 项，通过 1,281 项，条件跳过 6 项。驱动生成的 RPM 清单、zypper 版本及文件列表查询在镜像数据库私有副本上读回一致。宿主 RPM 6.0.2 对副本执行 `--verifydb` 时获取 `.rpm.lock` 返回权限拒绝，原始退出码 255。真实客体的 RPM 4.20.1 数据库审计和包事务仍待验收。
+
+### 2026-11-30 停止态 NDB 清单
+
+候选存储后端在 `.rpm.lock` 上取得 POSIX 共享锁，在 `Packages.db` 上取得 NDB 共享文件锁。两者均为非阻塞获取。读取器校验每条主记录的校验和、主库与索引的共同代际、18 个二级索引的布局，以及包名索引对主记录的指向。遇到未登记的数据块、残留的重建索引或读取期间换文件时，保留数据库并返回错误。两份文件共用 32 MiB 输入预算。[读取器](../src/unifier/rpm_ndb.py) · [RPM 的主库锁与写入顺序](https://github.com/rpm-software-management/rpm/blob/rpm-4.20.1-release/lib/backend/ndb/rpmpkg.c) · [RPM 的索引代际检查](https://github.com/rpm-software-management/rpm/blob/rpm-4.20.1-release/lib/backend/ndb/glue.c)
+
+固定镜像的数据库为第 133 代。读取器得到 124 条记录，宿主 RPM 在另一份私有副本上全量查询及按 119 个不同包名查询，三份规范化清单逐字节相同。41 项定向回归通过，包含独立写进程争锁、缺索引、代际不符、校验和错误、中断写入残留、文件替换和原有 Fedora SQLite 读取。正式目标仍执行三目标准入。SUSE02 的真实同管理根观察和客体内的恢复继续按下表验收。[候选回归](../tests/test_rpm_ndb.py)
 
 ## 启用和验收
 
@@ -34,4 +54,18 @@ v0.0.9 计划加入第四个客体，初步范围为 Debian 13、Fedora 44、Arc
 | SUSE04 生命周期与用户路径 | 固定实例、三 CLI 同容器、租约 3→0、最后退出自动停止。再验收选择、安装、应用入口、启动、退出。首次 GUI 按独立显示和资源预算单独准入。 |
 | SUSE05 四目标回归 | 原三目标的 CLI、RPM 宿主分流、同派系拒绝、旧数据和候选包构建均通过；记录四目标支持边界、升级与回退证据。 |
 
-首次实机前核对能否复用合规既有 Leap 实例。确无可复用实例时，单独提交最多一台、指定异派系宿主、固定 digest、挂载、资源、保留和退出方案，取得明确授权再建立。当前 fixture 位于 `fixtures/`，产品目标表、镜像锁和可创建范围维持 v0.0.7 基线。[当前状态](../docs/当前状态.md) · [测试规范](../docs/测试禁令与规范.md)
+2026-11-25 本机 Fedora 44 的 rootless Podman 存储记录中，16 个现有容器的名称及来源镜像中未找到 Leap 候选。CPU 报告具备 x86-64-v2 所需增量特性，实际镜像中的指令、locale、RPM 数据库和 UID 映射仍待核对。若首测安排在本机，先登记一个专用 Leap 客体的固定摘要、资源、私有数据范围和停机收尾，按项目规范取得该次新建许可。当前可建目标仍为 v0.0.8 的三发行版。[当前状态](../docs/当前状态.md) · [测试规范](../docs/测试禁令与规范.md)
+
+## 2026-11-30 开发工作树实测
+
+开发版本 `0.0.9a1` 使用固定的 Leap 16.1.3.82 amd64 镜像。目标 ID 为 `opensuse-leap161`。目录、镜像锁、宿主派系准入、zypper 驱动与停止态 NDB 后端已接入产品。两个 RPM 客体均启用时，非交互安装须显式指定目标。隔离网络中的 zypper 使用本地仓库，直接安装 RPM 前通过客体受信密钥同时校验签名与摘要。
+
+| 范围 | 本机 Fedora 44 实测 |
+|---|---|
+| 创建与库存 | 原 Arch 管理根新增一个 rootless Leap 实例，网络为 none。首次运行的 RPM 清单与停机 NDB 的 124 条记录逐字节一致。独立原生包写入后，停止态读数随之变化，正式恢复重新对齐清单。 |
+| 包事务 | 已签名本地 RPM 完成 1.0 安装、升级至 2.0、删除。签名离线仓库分别通过安装、同发行线更新和删除。发行版签名的 GNU hello 通过默认依赖检查，并实际输出问候。未签名 RPM、未知签名密钥、损坏的仓库签名及不可达仓库均有拒绝回执。 |
+| 中断恢复 | 脚本失败产生原始码 107，RPM 已登记。单次 SIGTERM 产生 143，事务进入 needs-recovery。原 CID 停机后执行 pkg recover，RPM 审计通过，原生清单和停止态 NDB 的 SHA-256 完全一致，随后移除了中断测试包。 |
+| 应用与并发 | unifier install 实际补齐 python3-base 并登记 CLI，独立菜单目录收到入口。应用运行后正常退出。三个 CLI 同时存活，共用一个 CID、一次启动，租约从 3 降至 0，最后一次退出后实例停止。 |
+| 桌面范围 | 已从受信发行仓库核对 GTK3、Qt6 平台主题和 PipeWire 客户端包及其文件。图形会话、文件对话框和屏幕共享仍待实机验收。 |
+
+专项实测的命令、输入摘要、完整 CID、进程身份、资源峰值和各阶段结果见[本机回执](../artifacts/v009-leap-integration-20261130T125315-ScfYMb/report.md)。发布与日常安装仍按各自版本记录。

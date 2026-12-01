@@ -22,6 +22,8 @@ Use an **x86-64 Linux** host with **Python 3.11 or later**, cgroup v2, and worki
 | Fedora 44 | `fedora44` | DNF | `.rpm` |
 | Arch Linux | `arch` | pacman | `.pkg.tar.zst` |
 
+The v0.0.9 development checkout also supports **openSUSE Leap 16.1** (`opensuse-leap161`, zypper, RPM) on x86-64-v2 hosts outside the SUSE family. When Fedora and Leap are both enabled, select the RPM target with `unifier install --target opensuse-leap161 ./package.rpm`. Leap checks local RPMs against its trusted keys. [Leap adapter](设计/openSUSE-Leap适配-v0.0.9.md)
+
 The host must be on the compatibility whitelist and belong to a different distribution family from the guest. Ubuntu is part of the Debian family. Run `unifier compat matrix` to see the targets available on your host. [Host compatibility policy (简体中文)](设计/发行版派系白名单与容器关系-2026-10-28.md)
 
 ## Install

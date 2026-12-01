@@ -119,11 +119,13 @@ class DesktopAndRouting(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for name, header, expected in [('test.deb', b'!<arch>\n', 'debian13'),
-                                            ('test.rpm', b'\xed\xab\xee\xdb', 'fedora44'),
+                                            ('test.rpm', b'\xed\xab\xee\xdb', None),
                                             ('test.pkg.tar.zst', b'\x28\xb5\x2f\xfd', 'arch')]:
                 path = root / name;path.write_bytes(header)
                 result = route_package(path)
                 self.assertEqual(result['target'], expected)
+                if name.endswith('.rpm'):
+                    self.assertEqual(result['candidates'], ['fedora44', 'opensuse-leap161'])
                 self.assertEqual(result['validation'], 'native-package-manager-required')
             bad = root / 'bad.deb';bad.write_bytes(b'not a package')
             with self.assertRaisesRegex(UnifierError, 'mismatch'):

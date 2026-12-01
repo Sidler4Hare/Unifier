@@ -29,6 +29,13 @@ _RULES = {
         ("dependency-conflict", rf"(?::: )?unable to satisfy dependency '({_CAPABILITY})' required by [^\r\n]{{1,200}}"),
         ("dependency-conflict", rf"(?::: )?installing [^\r\n]{{1,160}} breaks dependency '({_CAPABILITY})' required by [^\r\n]{{1,200}}"),
     ),
+    "opensuse-leap161": (
+        ("missing-package", rf"No provider of ['\"]?({_NAME})['\"]? found\."),
+        ("missing-package", rf"Package ['\"]?({_NAME})['\"]? not found\."),
+        ("missing-package", rf"No package matching ['\"]?({_NAME})['\"]? is found\."),
+        ("dependency-conflict", rf"(?:Problem: (?:[0-9]{{1,3}}: )?|[-*] )?nothing provides ['\"]?({_CAPABILITY})['\"]?"
+         rf" needed by (?:the to be installed )?[^\r\n]{{1,200}}"),
+    ),
 }
 _PATTERNS = {name: tuple((kind, re.compile(pattern)) for kind, pattern in rules)
              for name, rules in _RULES.items()}
@@ -64,6 +71,13 @@ def _lookup(target, env_id, kind, name):
     if target == "fedora44":
         query = ["--whatprovides=" + name] if kind == "dependency-conflict" else [name]
         return [*prefix, "dnf", "repoquery", "--available", *query]
+    if target == "opensuse-leap161":
+        if kind == "dependency-conflict":
+            return [*prefix, "zypper", "--non-interactive", "search", "--match-exact", "--provides", name]
+        package = re.split(r"[<=>]", name, maxsplit=1)[0]
+        if PACKAGE_NAME.fullmatch(package):
+            return [*prefix, "zypper", "--non-interactive", "search", "--match-exact", package]
+        return None
     package = re.split(r"[<=>]", name, maxsplit=1)[0]
     if PACKAGE_NAME.fullmatch(package):
         return [*prefix, "pacman", "-Si", package]

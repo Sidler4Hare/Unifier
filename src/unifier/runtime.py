@@ -725,20 +725,17 @@ def container_state_from_inspect(name: str, data: dict) -> ContainerState:
     )
 
 
-def validate_created_spec(spec: CreateSpec, expected_cid: str, data: dict,
-                          image: dict, saved: dict) -> None:
-    """Verify the supported unused rootless layout without starting it.
-
-    ImageDigest can name another manifest alias of the same cached image. The
-    locked reference must resolve to the exact image ID used by the container.
-    Resource quotas belong to the caller's execution policy, not CreateSpec.
-    """
+def _validate_resume_spec_scope(spec: CreateSpec, expected_cid: str) -> None:
     if (not re.fullmatch(r'[0-9a-f]{64}', expected_cid) or spec.cuda is not None
             or spec.session_mounts or spec.selinux_label != 'default'
             or spec.user_namespace != 'rootless-default' or spec.ipc != 'private'
             or spec.share_label_policy != PRESERVE_HOST):
         raise UnifierError('resume-create supports only an explicit headless rootless layout')
-    cfg, hc, state = data.get('Config', {}), data.get('HostConfig', {}), data.get('State', {})
+
+
+def _validate_resume_ownership_and_image(spec: CreateSpec, expected_cid: str, data: dict,
+                                         image: dict) -> str:
+    cfg = data.get('Config', {})
     labels = cfg.get('Labels') or {}
     expected_labels = {LABEL_PROJECT: spec.project, LABEL_ENV: spec.env_id, LABEL_ROLE: ROLE_ENVIRONMENT}
     image_id = str(image.get('Id', '')).removeprefix('sha256:')
@@ -750,6 +747,11 @@ def validate_created_spec(spec: CreateSpec, expected_cid: str, data: dict,
             or spec.image not in (image.get('RepoDigests') or [])
             or image.get('Os') != 'linux' or image.get('Architecture') != 'amd64'):
         raise UnifierError('resume-create container ownership or locked image differs')
+    return image_id
+
+
+def _validate_resume_never_started(data: dict) -> None:
+    state = data.get('State', {})
     zero_time = '0001-01-01T00:00:00Z'
     # conmon can report a pre-start failure while the container remains unused.
     # Keep that bounded diagnostic intact; execution history below is decisive.
@@ -762,6 +764,11 @@ def validate_created_spec(spec: CreateSpec, expected_cid: str, data: dict,
             or data.get('RestartCount') != 0 or data.get('ExecIDs')
             or data.get('Pod') or data.get('Dependencies') or data.get('IsInfra') or data.get('IsService')):
         raise UnifierError('resume-create requires a never-started created container')
+
+
+def _validate_resume_runtime_config(spec: CreateSpec, expected_cid: str, data: dict,
+                                    expected_env: set[str]) -> None:
+    cfg, hc = data.get('Config', {}), data.get('HostConfig', {})
     if (cfg.get('Entrypoint') != [SLEEPER] or cfg.get('Cmd') != ['infinity']
             or data.get('Path') != '/run/podman-init' or data.get('Args') != ['--', SLEEPER, 'infinity']
             or cfg.get('User') not in ('', '0', '0:0') or cfg.get('WorkingDir') not in ('', '/')
@@ -774,19 +781,25 @@ def validate_created_spec(spec: CreateSpec, expected_cid: str, data: dict,
                 'CapAdd', 'CapDrop', 'GroupAdd', 'VolumesFrom', 'PublishAllPorts', 'PortBindings',
                 'Devices', 'DeviceRequests', 'DeviceCgroupRules', 'CDIDevices', 'Tmpfs'))):
         raise UnifierError('resume-create command or namespace configuration differs')
-    expected_env = set((image.get('Config') or {}).get('Env') or []) | {'container=podman'}
     # A failed pre-start attempt can persist Podman's defaults in inspect even
     # while the saved OCI environment remains the original image environment.
     defaults = {'HOME=/root', 'HOSTNAME=' + expected_cid[:12]}
     if (cfg.get('Hostname') != expected_cid[:12]
             or not expected_env <= set(cfg.get('Env') or []) <= expected_env | defaults):
         raise UnifierError('resume-create environment differs from the cached image')
+
+
+def _validate_resume_mounts(spec: CreateSpec, data: dict) -> None:
     mounts = data.get('Mounts') or []
     if (len(mounts) != len(spec.mounts)
             or sorted((m.get('Source'), m.get('Destination')) for m in mounts) != sorted(spec.mounts)
             or any(m.get('Type') != 'bind' or m.get('RW') is not True
                    or m.get('Mode') not in ('', None) for m in mounts)):
         raise UnifierError('resume-create shared mounts differ')
+
+
+def _validate_resume_saved_process(spec: CreateSpec, expected_cid: str, data: dict,
+                                   image_id: str, expected_env: set[str], saved: dict) -> None:
     if (saved.get('id') != expected_cid or saved.get('name') != spec.name
             or saved.get('staticDir') != data.get('StaticDir')
             or saved.get('rootfsImageID') != image_id or saved.get('rootfsImageName') != spec.image):
@@ -804,8 +817,11 @@ def validate_created_spec(spec: CreateSpec, expected_cid: str, data: dict,
             or process.get('user') != {'uid': 0, 'gid': 0}
             or set(process.get('env') or []) != expected_env):
         raise UnifierError('resume-create saved rootless execution layout differs')
+
+
+def _validate_resume_saved_mounts(spec: CreateSpec, saved: dict) -> None:
     shares, devices, init_count = [], [], 0
-    for mount in oci.get('mounts', []):
+    for mount in saved['spec'].get('mounts', []):
         if mount.get('type') != 'bind':
             continue
         pair = (mount.get('source'), mount.get('destination'))
@@ -825,6 +841,24 @@ def validate_created_spec(spec: CreateSpec, expected_cid: str, data: dict,
             raise UnifierError('resume-create has an unexpected saved host bind')
     if sorted(shares) != sorted(spec.mounts) or sorted(devices) != sorted(spec.devices) or init_count != 1:
         raise UnifierError('resume-create saved mount/device set differs')
+
+
+def validate_created_spec(spec: CreateSpec, expected_cid: str, data: dict,
+                          image: dict, saved: dict) -> None:
+    """Verify the supported unused rootless layout without starting it.
+
+    ImageDigest can name another manifest alias of the same cached image. The
+    locked reference must resolve to the exact image ID used by the container.
+    Resource quotas belong to the caller's execution policy, not CreateSpec.
+    """
+    _validate_resume_spec_scope(spec, expected_cid)
+    image_id = _validate_resume_ownership_and_image(spec, expected_cid, data, image)
+    _validate_resume_never_started(data)
+    expected_env = set((image.get('Config') or {}).get('Env') or []) | {'container=podman'}
+    _validate_resume_runtime_config(spec, expected_cid, data, expected_env)
+    _validate_resume_mounts(spec, data)
+    _validate_resume_saved_process(spec, expected_cid, data, image_id, expected_env, saved)
+    _validate_resume_saved_mounts(spec, saved)
 
 
 class PodmanRuntime:
@@ -1000,6 +1034,63 @@ class PodmanRuntime:
             return None
         return container_state_from_inspect(name, payload[0])
 
+    @staticmethod
+    def _verify_cuda_start(info: ContainerState, render_node: RenderNode | None,
+                           camera: CameraDevice | None) -> str:
+        if render_node is not None:
+            raise UnifierError("cannot add a DRM render node to a CUDA container")
+        if camera is not None:
+            raise UnifierError("cannot add a desktop camera to a CUDA container")
+        try:
+            identity = json.loads(info.cuda)
+        except (TypeError, ValueError) as exc:
+            raise UnifierError('CUDA container identity is invalid') from exc
+        cuda = require_cuda_identity(identity)
+        if (cuda.library, CUDA_LIBRARY, False) not in (info.bind_mounts or ()):
+            raise UnifierError('CUDA driver bind is missing or writable')
+        return info.container_id
+
+    @staticmethod
+    def _verify_wayland_start(name: str, info: ContainerState, wayland: WaylandRefresh) -> None:
+        if (name != info.container_id or not re.fullmatch(r"[0-9a-f]{64}", name)
+                or not is_managed_wayland_bind(info.mounts, wayland.old)):
+            raise UnifierError("container identity or saved Wayland bind changed before start")
+
+    def _start_portal_or_camera(self, name: str, info: ContainerState,
+                                portal_mount: PortalMount | None, wayland: WaylandRefresh | None,
+                                render_node: RenderNode | None, camera: CameraDevice | None) -> None:
+        try:
+            if portal_mount is not None:
+                validate_saved_portal_mounts(info.mounts, allowed_source=portal_mount.path)
+            if render_node is not None:
+                require_no_native_drm(info)
+                validate_saved_mounts(info.mounts, render_node.path)
+            options = {}
+            if camera is not None:
+                if (name != info.container_id or not re.fullmatch(r"[0-9a-f]{64}", name)
+                        or info.running or info.pid not in (0, None) or info.status not in STOPPED
+                        or info.bind_mounts is None):
+                    raise ValueError("camera mount requires a stopped container with a full ID and known mounts")
+                require_no_native_camera(info)
+                validate_saved_camera_mounts(info.mounts, camera.path)
+                options["camera"] = camera
+            start_with_portal_mount(self._check, name, portal_mount, wayland, render_node, **options)
+        except (OSError, ValueError) as exc:
+            what = "desktop camera" if camera is not None else "private Portal directory"
+            raise UnifierError(f"cannot attach the {what}: {exc}") from exc
+
+    def _start_render_node_only(self, name: str, info: ContainerState,
+                                render_node: RenderNode, wayland: WaylandRefresh | None) -> None:
+        try:
+            require_stopped(info)
+            if name != info.container_id:
+                raise ValueError("container identity changed before render-node start")
+            require_no_native_drm(info)
+            validate_saved_mounts(info.mounts, render_node.path)
+            start_with_render_node(self._check, name, render_node, wayland)
+        except (OSError, ValueError) as exc:
+            raise UnifierError(f"cannot mount configured DRM render node: {exc}") from exc
+
     def start(self, name: str, *, project: str, env_id: str,
               wayland: WaylandRefresh | None = None,
               render_node: RenderNode | None = None,
@@ -1011,53 +1102,14 @@ class PodmanRuntime:
                     or info.running or info.status not in STOPPED or info.bind_mounts is None):
                 raise UnifierError("Portal mount requires a stopped container with a full ID and known mounts")
         if info.cuda is not None:
-            if render_node is not None:
-                raise UnifierError("cannot add a DRM render node to a CUDA container")
-            if camera is not None:
-                raise UnifierError("cannot add a desktop camera to a CUDA container")
-            try:
-                identity = json.loads(info.cuda)
-            except (TypeError, ValueError) as exc:
-                raise UnifierError('CUDA container identity is invalid') from exc
-            cuda = require_cuda_identity(identity)
-            if (cuda.library, CUDA_LIBRARY, False) not in (info.bind_mounts or ()):
-                raise UnifierError('CUDA driver bind is missing or writable')
-            name = info.container_id
+            name = self._verify_cuda_start(info, render_node, camera)
         if wayland is not None:
-            if (name != info.container_id or not re.fullmatch(r"[0-9a-f]{64}", name)
-                    or not is_managed_wayland_bind(info.mounts, wayland.old)):
-                raise UnifierError("container identity or saved Wayland bind changed before start")
+            self._verify_wayland_start(name, info, wayland)
         if portal_mount is not None or camera is not None:
-            try:
-                if portal_mount is not None:
-                    validate_saved_portal_mounts(info.mounts, allowed_source=portal_mount.path)
-                if render_node is not None:
-                    require_no_native_drm(info)
-                    validate_saved_mounts(info.mounts, render_node.path)
-                options = {}
-                if camera is not None:
-                    if (name != info.container_id or not re.fullmatch(r"[0-9a-f]{64}", name)
-                            or info.running or info.pid not in (0, None) or info.status not in STOPPED
-                            or info.bind_mounts is None):
-                        raise ValueError("camera mount requires a stopped container with a full ID and known mounts")
-                    require_no_native_camera(info)
-                    validate_saved_camera_mounts(info.mounts, camera.path)
-                    options["camera"] = camera
-                start_with_portal_mount(self._check, name, portal_mount, wayland, render_node, **options)
-            except (OSError, ValueError) as exc:
-                what = "desktop camera" if camera is not None else "private Portal directory"
-                raise UnifierError(f"cannot attach the {what}: {exc}") from exc
+            self._start_portal_or_camera(name, info, portal_mount, wayland, render_node, camera)
             return
         if render_node is not None:
-            try:
-                require_stopped(info)
-                if name != info.container_id:
-                    raise ValueError("container identity changed before render-node start")
-                require_no_native_drm(info)
-                validate_saved_mounts(info.mounts, render_node.path)
-                start_with_render_node(self._check, name, render_node, wayland)
-            except (OSError, ValueError) as exc:
-                raise UnifierError(f"cannot mount configured DRM render node: {exc}") from exc
+            self._start_render_node_only(name, info, render_node, wayland)
             return
         if wayland is not None:
             try:

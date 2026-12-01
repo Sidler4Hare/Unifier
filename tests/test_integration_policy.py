@@ -38,10 +38,13 @@ class IntegrationPolicyTests(unittest.TestCase):
                 ("debian", {"fedora44", "arch"}),
                 ("ubuntu", {"fedora44", "arch"}),
                 ("arch", {"debian13", "fedora44"}),
-                ("rocky", {"debian13", "fedora44", "arch"})):
+                ("rocky", {"debian13", "fedora44", "arch"}),
+                ("opensuse-leap", {"debian13", "fedora44", "arch"})):
+            if host != "opensuse-leap":
+                expected.add("opensuse-leap161")
             with self.subTest(host=host):
                 facts = {"os_release": {"ID": host}, "system": "Linux",
-                         "machine": "x86_64", "libc": "glibc"}
+                         "machine": "x86_64", "libc": "glibc", "x86_64_v2": True}
                 selected, plans = admitted_targets(config, targets, host_facts=facts)
                 self.assertEqual({item[1] for item in selected}, expected)
                 self.assertEqual({name for name, plan in plans.items() if plan["allowed"]}, expected)

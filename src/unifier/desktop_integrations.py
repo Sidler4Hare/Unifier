@@ -123,11 +123,9 @@ class DesktopIntegrationManager:
             "after_sha256": _sha(after),
         }
 
-    def install(self, project_identifier: str, *, session_uuid=None, app_id=None,
-                name: str | None = None, icon: str | None = None,
-                wm_class: str | None = None, mime_type: str | None = None,
-                extension: str | None = None, desktop_alias: str | None = None,
-                menu_only: bool = False, terminal: bool = False) -> dict:
+    def _validate_install_inputs(self, project_identifier: str, session_uuid,
+                                 app_id, mime_type: str | None,
+                                 extension: str | None, menu_only: bool) -> tuple[dict, dict | None]:
         project = self.sessions.projects.show(project_identifier)
         project_uuid = project["project_uuid"]
         launch = None
@@ -137,8 +135,7 @@ class DesktopIntegrationManager:
             if launch["environment_id"] != project["environment_binding"]["environment_id"]:
                 raise UnifierError("application belongs to another project environment")
         else:
-            self.sessions.prepare(project_uuid, cwd=project.get("default_save_root"),
-                                  argv=[], env_keys=[])
+            self.sessions.prepare(project_uuid, cwd=project.get("default_save_root"), argv=[], env_keys=[])
             if mime_type and not menu_only:
                 raise UnifierError(
                     "a file association needs an existing application record; "
@@ -150,8 +147,7 @@ class DesktopIntegrationManager:
             if session["state"] in {"retired", "failed"}:
                 raise UnifierError(f"session is {session['state']}; refusing to export it")
             if session["environment_binding"] != project["environment_binding"]:
-                raise UnifierError(
-                    "session environment instance differs from the project; re-plan it")
+                raise UnifierError("session environment instance differs from the project; re-plan it")
             if session["root_uuid"] != project["root_uuid"]:
                 raise UnifierError("session root differs from the project")
         if mime_type and menu_only:
@@ -160,49 +156,38 @@ class DesktopIntegrationManager:
             raise UnifierError("a MIME association requires --extension")
         if extension and not mime_type:
             raise UnifierError("--extension requires --mime-type")
+        return project, launch
 
-        if desktop_alias is not None:
-            desktop_name = validate_app_id(desktop_alias)
-        elif app_id is not None:
-            desktop_name = desktop_id(self.root, app_id)
-        else:
-            desktop_name = desktop_id(self.root, "project-" + project_uuid[:8])
-        desktop_path = self.host.applications / (desktop_name + ".desktop")
-        options = {
-            "display_name": name,
-            "icon": icon,
-            "wm_class": wm_class,
-            "extension": extension,
-            "terminal": bool(terminal),
-            "menu_only": bool(menu_only),
-        }
-
+    def _check_existing_desktop_path(self, desktop_path: Path, project_uuid: str,
+                                     app_id, session_uuid, mime_type: str | None,
+                                     options: dict) -> dict | None:
         # Repeated export of the same installed target is idempotent. A change
         # to name/icon/terminal/extension is not silently ignored: the previous
         # journal must be revoked before it can be replaced honestly.
         for existing in self._records():
-            if existing.get("desktop_path") == str(desktop_path):
-                if (existing["state"] in {"installed", "installing", "planned"}
-                        and existing["project_uuid"] == project_uuid
-                        and existing.get("app_id") == app_id
-                        and existing.get("session_uuid") == session_uuid
-                        and existing.get("mime_type") == mime_type):
-                    if existing.get("options") not in (None, options):
-                        raise UnifierError(
-                            f"desktop path {desktop_path} is already installed with "
-                            "different options; revoke that integration first")
-                    return dict(existing)
-                if existing["state"] != "revoked":
+            if existing.get("desktop_path") != str(desktop_path):
+                continue
+            if (existing["state"] in {"installed", "installing", "planned"}
+                    and existing["project_uuid"] == project_uuid
+                    and existing.get("app_id") == app_id
+                    and existing.get("session_uuid") == session_uuid
+                    and existing.get("mime_type") == mime_type):
+                if existing.get("options") not in (None, options):
                     raise UnifierError(
-                        f"desktop path {desktop_path} already belongs to integration "
-                        f"{existing['integration_uuid']} ({existing['state']})")
+                        f"desktop path {desktop_path} is already installed with "
+                        "different options; revoke that integration first")
+                return dict(existing)
+            if existing["state"] != "revoked":
+                raise UnifierError(
+                    f"desktop path {desktop_path} already belongs to integration "
+                    f"{existing['integration_uuid']} ({existing['state']})")
+        return None
 
-        foreign_existing = (
-            desktop_path.exists()
-            and not any(record.get("desktop_path") == str(desktop_path)
-                        and record["state"] != "revoked"
-                        for record in self._records()))
-        integration_uuid = str(uuid.uuid4())
+    def _render_integration_files(self, project: dict, launch: dict | None,
+                                  desktop_path: Path, integration_uuid: str,
+                                  meta: dict) -> tuple[str | None, str | None, list[dict]]:
+        project_uuid = project["project_uuid"]
+        app_id = meta["app_id"]
         app_instance_uuid = None
         execution_sha256 = None
         if app_id is not None:
@@ -213,8 +198,7 @@ class DesktopIntegrationManager:
             execution_sha256 = execution_fingerprint(launch)
             launcher = self._app_launcher(
                 project_uuid, app_id, integration_uuid=integration_uuid,
-                app_instance_uuid=app_instance_uuid,
-                execution_sha256=execution_sha256)
+                app_instance_uuid=app_instance_uuid, execution_sha256=execution_sha256)
         else:
             launcher = self._project_launcher(project_uuid, integration_uuid)
         extra_fields = {}
@@ -225,52 +209,70 @@ class DesktopIntegrationManager:
         entry_text = render_desktop_entry(
             launcher=launcher, app_id=app_id or ("project-" + project_uuid[:8]),
             environment_id=project["environment_binding"]["environment_id"],
-            project=project_uuid, mime_type=mime_type,
-            name=name or project.get("alias") or (
-                launch.get("id") if launch else project_uuid),
-            icon=icon, wm_class=wm_class, terminal=terminal,
-            integration_uuid=integration_uuid, session_uuid=session_uuid,
+            project=project_uuid, mime_type=meta["mime_type"],
+            name=meta["name"] or project.get("alias") or (launch.get("id") if launch else project_uuid),
+            icon=meta["icon"], wm_class=meta["wm_class"], terminal=meta["terminal"],
+            integration_uuid=integration_uuid, session_uuid=meta["session_uuid"],
             extra_fields=extra_fields)
-        files = [self._file_plan(desktop_path, "desktop-entry",
-                                 entry_text.encode("utf-8"))]
-        if mime_type:
+        files = [self._file_plan(desktop_path, "desktop-entry", entry_text.encode("utf-8"))]
+        if meta["mime_type"]:
             mimeapps_before = _read(self.host.mimeapps)
             try:
-                before_text = (None if mimeapps_before is None
-                               else mimeapps_before.decode("utf-8"))
+                before_text = None if mimeapps_before is None else mimeapps_before.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise UnifierError(f"mimeapps.list is not UTF-8: {exc}") from exc
-            after_text = add_mime_association(
-                before_text, mime_type, desktop_path.name)
-            files.append(self._file_plan(
-                self.host.mimeapps, "mime-default",
-                after_text.encode("utf-8")))
+            after_text = add_mime_association(before_text, meta["mime_type"], desktop_path.name)
+            files.append(self._file_plan(self.host.mimeapps, "mime-default", after_text.encode("utf-8")))
             mime_path = self.host.mime_packages / (integration_uuid + ".xml")
             files.append(self._file_plan(
                 mime_path, "mime-package",
-                render_mime_xml(mime_type, extension).encode("utf-8")))
+                render_mime_xml(meta["mime_type"], meta["extension"]).encode("utf-8")))
+        return app_instance_uuid, execution_sha256, files
+
+    def install(self, project_identifier: str, *, session_uuid=None, app_id=None,
+                name: str | None = None, icon: str | None = None,
+                wm_class: str | None = None, mime_type: str | None = None,
+                extension: str | None = None, desktop_alias: str | None = None,
+                menu_only: bool = False, terminal: bool = False) -> dict:
+        project, launch = self._validate_install_inputs(
+            project_identifier, session_uuid, app_id, mime_type, extension, menu_only)
+        project_uuid = project["project_uuid"]
+        if desktop_alias is not None:
+            desktop_name = validate_app_id(desktop_alias)
+        elif app_id is not None:
+            desktop_name = desktop_id(self.root, app_id)
+        else:
+            desktop_name = desktop_id(self.root, "project-" + project_uuid[:8])
+        desktop_path = self.host.applications / (desktop_name + ".desktop")
+        options = {
+            "display_name": name, "icon": icon, "wm_class": wm_class,
+            "extension": extension, "terminal": bool(terminal), "menu_only": bool(menu_only),
+        }
+        reused = self._check_existing_desktop_path(
+            desktop_path, project_uuid, app_id, session_uuid, mime_type, options)
+        if reused is not None:
+            return reused
+        foreign_existing = (
+            desktop_path.exists()
+            and not any(record.get("desktop_path") == str(desktop_path)
+                        and record["state"] != "revoked" for record in self._records()))
+        integration_uuid = str(uuid.uuid4())
+        meta = {"app_id": app_id, "session_uuid": session_uuid, "name": name, "icon": icon,
+                "wm_class": wm_class, "mime_type": mime_type, "extension": extension, "terminal": terminal}
+        app_instance_uuid, execution_sha256, files = self._render_integration_files(
+            project, launch, desktop_path, integration_uuid, meta)
         stamp = self._clock()
         record = {
-            "schema_version": SCHEMA_VERSION,
-            "integration_uuid": integration_uuid,
-            "project_uuid": project_uuid,
-            "session_uuid": session_uuid,
-            "app_id": app_id,
-            "app_instance_uuid": app_instance_uuid,
+            "schema_version": SCHEMA_VERSION, "integration_uuid": integration_uuid,
+            "project_uuid": project_uuid, "session_uuid": session_uuid,
+            "app_id": app_id, "app_instance_uuid": app_instance_uuid,
             "execution_fingerprint": execution_sha256,
             "environment_id": project["environment_binding"]["environment_id"],
             "environment_binding": dict(project["environment_binding"]),
-            "desktop_id": desktop_name,
-            "desktop_path": str(desktop_path),
-            "mime_type": mime_type,
-            "extension": extension,
-            "terminal": bool(terminal),
-            "options": options,
-            "state": "planned",
-            "files": files,
-            "conflict": None,
-            "created_at": stamp,
-            "updated_at": stamp,
+            "desktop_id": desktop_name, "desktop_path": str(desktop_path),
+            "mime_type": mime_type, "extension": extension, "terminal": bool(terminal),
+            "options": options, "state": "planned", "files": files,
+            "conflict": None, "created_at": stamp, "updated_at": stamp,
         }
         record = self._save(record)
         if foreign_existing:
@@ -280,12 +282,8 @@ class DesktopIntegrationManager:
                              "reason": "an externally owned desktop file already exists; "
                                        "refusing to replace it"},
                 "updated_at": self._clock()})
-            raise UnifierError(
-                f"refusing to replace existing desktop file {desktop_path}")
-        try:
-            self._publish(record)
-        except UnifierError:
-            raise
+            raise UnifierError(f"refusing to replace existing desktop file {desktop_path}")
+        self._publish(record)
         return self.show(integration_uuid)
 
     def _conflict(self, record: dict, path: Path, reason: str) -> dict:

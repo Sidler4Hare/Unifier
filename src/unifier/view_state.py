@@ -9,6 +9,15 @@ from unifier.record_ids import validate_uuid
 from unifier.identity import validate_binding
 from unifier.json_records import JsonRecordCollection
 from unifier.process_identity import process_stamp
+from unifier.schema import (
+    check_schema_version,
+    opt_choice,
+    opt_int,
+    opt_str,
+    require_abs_path,
+    require_dict,
+    require_str,
+)
 from unifier.view_journal import read_journal
 
 
@@ -16,6 +25,14 @@ SCHEMA_VERSION = 1
 STATES = {"starting", "ready", "revoking", "failed", "stale", "needs-reconciliation"}
 PID_FIELDS = ("owner_pid", "worker_pid", "broker_pid", "broker_launcher_pid")
 STAMP_FIELDS = ("owner_stamp", "worker_stamp", "broker_stamp", "broker_launcher_stamp")
+_STORAGE_REF_STATES = {
+    "none", "mounting", "mounted", "releasing", "released",
+    "release-failed", "needs-reconciliation",
+}
+_PATH_FIELDS = (
+    "control_socket", "storage_socket", "spec_path", "log_path",
+    "runtime_dir", "storage_journal", "ready_path",
+)
 
 
 def _canonical_uuid(value, label):
@@ -23,21 +40,14 @@ def _canonical_uuid(value, label):
 
 
 def _absolute(value, label):
-    if (not isinstance(value, str) or not value.startswith("/")
-            or "\x00" in value or "\n" in value):
-        raise UnifierError(f"view {label} must be an absolute path")
-    return value
+    return require_abs_path(value, f"view {label} must be an absolute path")
 
 
 def validate_view_record(record: dict) -> dict:
-    if not isinstance(record, dict):
-        raise UnifierError("view record must be an object")
-    version = record.get("schema_version")
-    if isinstance(version, bool) or not isinstance(version, int) or version != SCHEMA_VERSION:
-        raise UnifierError(f"view schema_version {version!r} is not supported")
+    require_dict(record, "view record must be an object")
+    check_schema_version(record.get("schema_version"), max_version=SCHEMA_VERSION, label="view", exact=True)
     _canonical_uuid(record.get("view_uuid"), "view_uuid")
-    if not isinstance(record.get("environment_id"), str) or not record["environment_id"]:
-        raise UnifierError("view environment_id must be a non-empty string")
+    require_str(record, "environment_id", message="view environment_id must be a non-empty string")
     validate_binding(record.get("environment_binding"))
     if record.get("state") not in STATES:
         raise UnifierError(f"unknown view state: {record.get('state')!r}")
@@ -48,38 +58,24 @@ def validate_view_record(record: dict) -> dict:
     if record.get("backend") != "podman-overlay":
         raise UnifierError("view backend must be podman-overlay")
     for key in PID_FIELDS:
-        value = record.get(key)
-        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
-            raise UnifierError(f"view {key} must be a positive integer or null")
-    for key in STAMP_FIELDS:
-        value = record.get(key)
-        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
-            raise UnifierError(f"view {key} must be an integer or null")
-    for key in ("control_socket", "storage_socket", "spec_path", "log_path",
-                "runtime_dir", "storage_journal", "ready_path"):
+        opt_int(record, key, minimum=1, message=f"view {key} must be a positive integer or null",
+                min_message=f"view {key} must be a positive integer or null")
+    for key in (*STAMP_FIELDS, "runtime_dev", "runtime_ino"):
+        opt_int(record, key, message=f"view {key} must be an integer or null")
+    for key in _PATH_FIELDS:
         if record.get(key) is not None:
             _absolute(record[key], key)
-    for key in ("runtime_dev", "runtime_ino"):
-        if record.get(key) is not None and (
-                isinstance(record[key], bool) or not isinstance(record[key], int)):
-            raise UnifierError(f"view {key} must be an integer or null")
-    if record.get("cleanup_errors") is not None and not isinstance(
-            record["cleanup_errors"], list):
+    if record.get("cleanup_errors") is not None and not isinstance(record["cleanup_errors"], list):
         raise UnifierError("view cleanup_errors must be a list")
-    if record.get("storage_ref_state") not in {
-            None, "none", "mounting", "mounted", "releasing", "released",
-            "release-failed", "needs-reconciliation"}:
-        raise UnifierError("view storage_ref_state is invalid")
-    if record.get("storage_nonce") is not None and not isinstance(
-            record["storage_nonce"], str):
-        raise UnifierError("view storage_nonce must be a string")
-    if not isinstance(record.get("created_at"), str) or not isinstance(record.get("updated_at"), str):
-        raise UnifierError("view timestamps must be strings")
-    if not isinstance(record.get("uid_map"), dict):
-        raise UnifierError("view uid_map must be an object")
+    opt_choice(record, "storage_ref_state", _STORAGE_REF_STATES, allow_none=True,
+               type_message="view storage_ref_state is invalid",
+               unknown_message="view storage_ref_state is invalid")
+    opt_str(record, "storage_nonce", message="view storage_nonce must be a string")
+    for key in ("created_at", "updated_at"):
+        require_str(record, key, allow_empty=True, message="view timestamps must be strings")
+    require_dict(record.get("uid_map"), "view uid_map must be an object")
     for key in ("fuse_access_uid", "fuse_access_gid"):
-        if key in record and (isinstance(record[key], bool) or not isinstance(record[key], int)):
-            raise UnifierError(f"view {key} must be an integer")
+        opt_int(record, key, allow_none=False, message=f"view {key} must be an integer")
     if record.get("namespace_caps") not in (None, "not-assumed"):
         raise UnifierError("view namespace_caps must be 'not-assumed'")
     return record

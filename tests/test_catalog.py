@@ -172,7 +172,7 @@ class CatalogContract(unittest.TestCase):
 
     def test_legacy_records_agree_with_actual_three_driver_transactions(self):
         from test_packages import PackageBoxes, StaticHost
-        for target in PREPARED:
+        for target in ("debian13", "fedora44", "arch"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
                 runtime = PackageBoxes()
                 service, _ = service_in(Path(temporary), runtime)
@@ -211,7 +211,7 @@ class CatalogContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "test.rpm"
             path.write_bytes(b"\xed\xab\xee\xdb")
-            single = route_package(path)
+            single = route_package(path, {"fedora44": {}})
             self.assertEqual(single["target"], "fedora44")
             self.assertEqual(single["candidates"], ["fedora44"])
             several = route_package(path, {"fedora44": {}, "opensuse-leap": OPENSUSE})

@@ -6,13 +6,12 @@ missing: a stopped environment has no cgroup, and an unreadable file is
 recorded as an error instead of a zero.
 """
 
-import datetime as dt
 import math
 import os
 from pathlib import Path
 import time
-from zoneinfo import ZoneInfo
 
+from unifier.clock import now_iso
 from unifier.errors import UnifierError
 
 
@@ -66,7 +65,7 @@ SUMMARY_PATHS = (
 
 
 def timestamp() -> str:
-    return dt.datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+    return now_iso()
 
 
 def _read(path: Path) -> tuple[str | None, str | None]:

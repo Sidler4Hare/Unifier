@@ -31,6 +31,7 @@ _DPKG_STATES = _DPKG_ABSENT | {
 TIMEOUT_APT_UPDATE = 180
 TIMEOUT_APT_CHANGE = 300
 TIMEOUT_DNF = 300
+TIMEOUT_ZYPPER = 300
 TIMEOUT_PACMAN_KEY = 180
 TIMEOUT_PACMAN_SYNC = 900
 TIMEOUT_PACMAN_REMOVE = 300
@@ -39,9 +40,11 @@ _INDEX_MARKERS = (
     "Unable to locate package",
     "No match for argument",
     "target not found",
+    "No provider of",
 )
 _SIGNATURE_MARKERS = (
     "no_pubkey",
+    "signatures not ok",
     "invalid signature",
     "bad signature",
     "signature verification",
@@ -173,6 +176,15 @@ class PackageDriver:
     def inventory(self) -> list[str]:
         raise NotImplementedError
 
+    def package_files(self, name: str) -> list[str]:
+        raise NotImplementedError
+
+    def local_name(self, path: str) -> list[str]:
+        raise NotImplementedError
+
+    def database_audit(self) -> list[str]:
+        raise NotImplementedError
+
     def bootstrap(self, *, populate: bool) -> list[tuple[list[str], int]]:
         return []
 
@@ -247,10 +259,42 @@ class AptDriver(PackageDriver):
     def inventory(self) -> list[str]:
         return ["dpkg-query", "-W", "-f=${Package}\t${Version}\n"]
 
+    def package_files(self, name: str) -> list[str]:
+        return ["dpkg-query", "-L", name]
 
-class DnfDriver(PackageDriver):
-    name = "dnf"
+    def local_name(self, path: str) -> list[str]:
+        return ["dpkg-deb", "-f", path, "Package"]
+
+    def database_audit(self) -> list[str]:
+        return ["dpkg", "--audit"]
+
+
+class RpmDriver(PackageDriver):
+    """Queries delegated to the guest's rpm, including its native DB backend."""
+
     suffixes = (".rpm",)
+
+    def query(self, name: str) -> list[str]:
+        return ["rpm", "-q", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}.%{ARCH}\n", name]
+
+    def inventory(self) -> list[str]:
+        return ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}.%{ARCH}\n"]
+
+    def package_files(self, name: str) -> list[str]:
+        return ["rpm", "-ql", name]
+
+    def local_name(self, path: str) -> list[str]:
+        return ["rpm", "-qp", "--qf", "%{NAME}\\n", path]
+
+    def database_audit(self) -> list[str]:
+        return ["rpm", "--verifydb"]
+
+    def maintenance_rules(self) -> tuple:
+        return ((_RPM_SCRIPTLET_FAILED_RULE,) + _common_maintenance_rules())
+
+
+class DnfDriver(RpmDriver):
+    name = "dnf"
     application_font_package = "dejavu-sans-fonts"
 
     def install(self, packages: list[str]) -> list[tuple[list[str], int]]:
@@ -265,14 +309,26 @@ class DnfDriver(PackageDriver):
     def local(self, container_path: str, *, dependencies=()) -> list[tuple[list[str], int]]:
         return [(["dnf", "install", "-y", *dependencies, container_path], TIMEOUT_DNF)]
 
-    def query(self, name: str) -> list[str]:
-        return ["rpm", "-q", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}.%{ARCH}\n", name]
 
-    def inventory(self) -> list[str]:
-        return ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}.%{ARCH}\n"]
+class ZypperDriver(RpmDriver):
+    """Native package transactions on a pinned openSUSE Leap release."""
 
-    def maintenance_rules(self) -> tuple:
-        return ((_RPM_SCRIPTLET_FAILED_RULE,) + _common_maintenance_rules())
+    name = "zypper"
+    application_python_package = "python3-base"
+    application_font_package = "dejavu-fonts"
+
+    def install(self, packages: list[str]) -> list[tuple[list[str], int]]:
+        return [(["zypper", "--non-interactive", "install", *packages], TIMEOUT_ZYPPER)]
+
+    def update(self) -> list[tuple[list[str], int]]:
+        return [(["zypper", "--non-interactive", "update"], TIMEOUT_ZYPPER)]
+
+    def remove(self, packages: list[str]) -> list[tuple[list[str], int]]:
+        return [(["zypper", "--non-interactive", "remove", *packages], TIMEOUT_ZYPPER)]
+
+    def local(self, container_path: str, *, dependencies=()) -> list[tuple[list[str], int]]:
+        verify = ["rpmkeys", "--define", "_pkgverify_level all", "--checksig", container_path]
+        return [(verify, TIMEOUT_ZYPPER), *self.install([*dependencies, container_path])]
 
 
 class PacmanDriver(PackageDriver):
@@ -304,6 +360,15 @@ class PacmanDriver(PackageDriver):
     def inventory(self) -> list[str]:
         return ["pacman", "-Q"]
 
+    def package_files(self, name: str) -> list[str]:
+        return ["pacman", "-Ql", name]
+
+    def local_name(self, path: str) -> list[str]:
+        return ["pacman", "-Qp", path]
+
+    def database_audit(self) -> list[str]:
+        return ["pacman", "-Dk"]
+
     def bootstrap(self, *, populate: bool) -> list[tuple[list[str], int]]:
         steps = [(["pacman-key", "--init"], TIMEOUT_PACMAN_KEY)]
         if populate:
@@ -318,6 +383,7 @@ DRIVERS = {
     "apt": AptDriver(),
     "dnf": DnfDriver(),
     "pacman": PacmanDriver(),
+    "zypper": ZypperDriver(),
 }
 
 
@@ -333,13 +399,18 @@ def native_env(target: str) -> dict[str, str]:
     """English messages, still UTF-8.
 
     `LC_ALL=C` makes GnuPG print Latin-1 names such as "Keßler", and those
-    bytes are not valid UTF-8. `C.UTF-8` is present in all three locked images.
+    bytes are not valid UTF-8. `C.UTF-8` is present in the supported guests.
     """
     return driver_for(target).native_env()
 
 
-def package_command(argv: list[str], *, interactive: bool) -> list[str]:
+def package_command(argv: list[str], *, interactive: bool, offline: bool = False) -> list[str]:
     """Let the native tool ask its own questions when connected to a PTY."""
+    if argv[:2] == ["zypper", "--non-interactive"]:
+        flags = [] if interactive else ["--non-interactive"]
+        if offline:
+            flags.append("--no-remote")
+        return [argv[0], *flags, *argv[2:]]
     if not interactive:
         return list(argv)
     command = [part for part in argv if part not in {"-y", "--noconfirm"}]
@@ -386,8 +457,36 @@ def inventory_argv(target: str) -> list[str]:
     return driver_for(target).inventory()
 
 
-def explain_native_error(text: str) -> str | None:
+def _zypper_exit_detail(argv: list[str], code: int | None) -> str | None:
+    args = argv[1:]
+    while args and args[0] in {"--non-interactive", "--no-remote", "--xmlout"}:
+        args = args[1:]
+    if not args or args[0] not in {"install", "update", "remove", "patch", "search", "info",
+                                   "needs-rebooting"}:
+        return None
+    command = args[0]
+    if code == 102 and command in {"patch", "needs-rebooting"}:
+        return "Zypper reports a reboot is suggested."
+    if code == 103 and command in {"install", "update", "patch"}:
+        return "The package manager was updated. Run the command again to finish pending patches."
+    if code == 104:
+        if command in {"install", "remove"}:
+            return "Zypper could not find a requested package or capability."
+        if command in {"search", "info"}:
+            return "The query found no match."
+    return {
+        105: "Zypper was interrupted by a signal.",
+        106: "Zypper skipped a repository after a refresh failure.",
+        107: "An RPM script failed. The RPM may already be registered in the database.",
+    }.get(code)
+
+
+def explain_native_error(text: str, *, argv: list[str] | None = None,
+                         exit_code: int | None = None) -> str | None:
     """Short cause for a non-zero native tool. The raw tail stays beside it."""
+    if argv and argv[0] == "zypper":
+        if detail := _zypper_exit_detail(argv, exit_code):
+            return detail
     if any(marker in text for marker in _INDEX_MARKERS):
         return "The package is not in the repository index."
     lowered = text.lower()
@@ -514,7 +613,8 @@ def package_fingerprint(text: str) -> dict:
 
 
 def host_package_argv(os_id: str) -> list[str] | None:
-    if os_id == "fedora":
+    if os_id in {"fedora", "rhel", "centos", "rocky", "almalinux",
+                 "opensuse-leap", "opensuse-tumbleweed", "sles", "sled"}:
         return ["rpm", "-qa"]
     if os_id in {"debian", "ubuntu"}:
         return ["dpkg-query", "-W", "-f=${Package}\t${Version}\n"]

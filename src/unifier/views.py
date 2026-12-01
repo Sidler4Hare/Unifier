@@ -342,10 +342,10 @@ class ViewManager:
         access_policy = AccessStore(self.root).policy()
         access_policy.require(str(mount_dir), 'browse', directory=True)
         runtime_dir = _runtime_dir_for(view_uuid)
-        with self.service._lifecycle_lock(env_id):
+        with self.service.lifecycle_lock(env_id):
             record = self.service.store.load(env_id)
             assert_no_active_views(self.root, env_id)
-            info = self.service._require_owned(record)
+            info = self.service.require_owned(record)
             if info.running:
                 raise UnifierError(
                     f"environment {env_id} is running; stop it before opening a view")
@@ -661,8 +661,7 @@ class ViewManager:
             raise UnifierError(
                 f"BACKEND_UNAVAILABLE: {kind} options changed for {destination}")
 
-    def _collect_mounts(self, record: dict) -> tuple[list[dict], set[str]]:
-        cid = record["runtime"]["container_id"]
+    def _inspect_podman_mounts(self, cid: str) -> dict[str, dict]:
         result = subprocess.run(
             ["podman", "inspect", "--format", "{{json .Mounts}}", cid],
             capture_output=True, text=True, timeout=30, check=False)
@@ -676,28 +675,24 @@ class ViewManager:
             raise UnifierError(f"BACKEND_UNAVAILABLE: invalid mount JSON: {exc}") from exc
         if not isinstance(inspected, list):
             raise UnifierError("BACKEND_UNAVAILABLE: Podman mounts are not a list")
-        by_destination = {}
+        by_destination: dict[str, dict] = {}
         for item in inspected:
             if not isinstance(item, dict):
                 raise UnifierError("BACKEND_UNAVAILABLE: malformed Podman mount")
             destination = item.get("Destination")
-            source = item.get("Source")
             if not isinstance(destination, str) or not destination.startswith("/"):
                 raise UnifierError("BACKEND_UNAVAILABLE: mount destination is invalid")
-            destination = os.path.normpath(destination)
-            if destination in by_destination:
-                raise UnifierError(
-                    f"BACKEND_UNAVAILABLE: duplicate mount destination {destination}")
-            by_destination[destination] = item
-        data = []
-        extra_capabilities = set()
-        desktop_destinations = {
-            os.path.normpath(item.get("container", ""))
-            for item in ((record.get("desktop") or {}).get("mounts") or [])
-            if isinstance(item, dict) and isinstance(item.get("container"), str)
-        }
-        frozen = record.get("shared_mounts") or []
-        for item in frozen:
+            normalized = os.path.normpath(destination)
+            if normalized in by_destination:
+                raise UnifierError(f"BACKEND_UNAVAILABLE: duplicate mount destination {normalized}")
+            by_destination[normalized] = item
+        return by_destination
+
+    def _collect_recorded_mounts(self, record: dict, by_destination: dict[str, dict],
+                                 cid: str) -> list[dict]:
+        data: list[dict] = []
+        seen: set[str] = set()
+        for item in record.get("shared_mounts") or []:
             if not isinstance(item, dict):
                 raise UnifierError("BACKEND_UNAVAILABLE: malformed frozen share")
             host = item.get("host")
@@ -710,11 +705,11 @@ class ViewManager:
             if not isinstance(host, str) or not isinstance(source, str) or os.path.realpath(source) != os.path.realpath(host):
                 raise UnifierError(
                     f"BACKEND_UNAVAILABLE: frozen share source changed for {destination}")
-            self._verify_mount_options(item, mounted, destination,
-                                       kind="frozen share", cid=cid)
+            self._verify_mount_options(item, mounted, destination, kind="frozen share", cid=cid)
             data.append({"destination": destination, "source": source,
                          "type": mounted.get("Type", "bind"),
                          "options": self._mount_options(mounted)})
+            seen.add(destination)
         # Explicit persistent-mount records are the preferred contract for
         # nested binds and named volumes.
         persistent = record.get("persistent_mounts") or []
@@ -730,15 +725,22 @@ class ViewManager:
                     mounted.get("Source"), str) or os.path.realpath(mounted["Source"]) != os.path.realpath(host):
                 raise UnifierError(
                     f"BACKEND_UNAVAILABLE: persistent mount changed for {destination}")
-            self._verify_mount_options(item, mounted, destination,
-                                       kind="persistent mount", cid=cid)
-            if destination not in {entry["destination"] for entry in data}:
+            self._verify_mount_options(item, mounted, destination, kind="persistent mount", cid=cid)
+            if destination not in seen:
                 data.append({"destination": destination, "source": mounted["Source"],
                              "type": mounted.get("Type", "bind"),
                              "options": self._mount_options(mounted)})
+                seen.add(destination)
+        return data
+
+    def _classify_extra_mounts(self, by_destination: dict[str, dict],
+                               desktop_destinations: set[str],
+                               data: list[dict]) -> tuple[list[dict], set[str]]:
+        extra_capabilities: set[str] = set()
+        known = {entry["destination"] for entry in data}
         # Named volumes are persistent data, not a generated capability node.
         for destination, item in by_destination.items():
-            if destination in {entry["destination"] for entry in data}:
+            if destination in known:
                 continue
             if destination in desktop_destinations:
                 extra_capabilities.add(destination)
@@ -750,14 +752,14 @@ class ViewManager:
                         f"BACKEND_UNAVAILABLE: volume source is missing for {destination}")
                 data.append({"destination": destination, "source": source,
                              "type": "volume", "options": self._mount_options(item)})
+                known.add(destination)
         # A bind nested below a persistent volume/shared destination is a real
         # overlay layer, not a runtime capability. Other unexpected binds/tmpfs
         # stay fail-closed capability nodes.
         for destination, item in by_destination.items():
-            if destination in {entry["destination"] for entry in data}:
-                continue
-            if destination in desktop_destinations:
-                extra_capabilities.add(destination)
+            if destination in known or destination in desktop_destinations:
+                if destination in desktop_destinations:
+                    extra_capabilities.add(destination)
                 continue
             parent_data = any(
                 destination.startswith(entry["destination"].rstrip("/") + "/")
@@ -770,6 +772,17 @@ class ViewManager:
             else:
                 extra_capabilities.add(destination)
         return data, extra_capabilities
+
+    def _collect_mounts(self, record: dict) -> tuple[list[dict], set[str]]:
+        cid = record["runtime"]["container_id"]
+        by_destination = self._inspect_podman_mounts(cid)
+        desktop_destinations = {
+            os.path.normpath(item.get("container", ""))
+            for item in ((record.get("desktop") or {}).get("mounts") or [])
+            if isinstance(item, dict) and isinstance(item.get("container"), str)
+        }
+        data = self._collect_recorded_mounts(record, by_destination, cid)
+        return self._classify_extra_mounts(by_destination, desktop_destinations, data)
 
     def _capabilities(self, record: dict) -> list[str]:
         caps = {"/proc", "/sys", "/dev", "/run"}

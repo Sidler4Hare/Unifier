@@ -13,16 +13,16 @@ winning; matching only selects a root, it never authorizes a path by itself.
 from __future__ import annotations
 
 from contextlib import contextmanager
-import datetime as dt
 import fcntl
 import json
 import os
 from pathlib import Path, PurePosixPath
 import stat
 import uuid
-from zoneinfo import ZoneInfo
 
+from unifier import schema
 from unifier.atomic_io import atomic_replace
+from unifier.clock import now_iso
 from unifier.errors import UnifierError
 from unifier.record_ids import validate_uuid
 from unifier.root_identity import observe_root, resolve_identity, validate_identity
@@ -50,82 +50,63 @@ REQUIRED_FIELDS = (
 
 
 def _now() -> str:
-    return dt.datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+    return now_iso()
 
 
 def _choice(value, allowed: set[str], label: str) -> str:
-    if not isinstance(value, str):
-        raise UnifierError(f"data root {label} must be a string")
-    if value not in allowed:
-        raise UnifierError(f"unknown data root {label}: {value!r}")
-    return value
+    return schema.check_choice(
+        value, allowed, f"data root {label}", unknown_message=f"unknown data root {label}: {value!r}")
 
 
 def _canonical_root_uuid(value) -> str:
     return validate_uuid(value, "data root root_uuid")
 
 
+def _validate_source_view(source_view, record: dict, cleanup_policy: str, locator: str) -> None:
+    schema.require_dict(source_view, "data root source_view must be an object")
+    if record["backend"] != "local-directory":
+        raise UnifierError("a read-only FUSE source view requires the local-directory backend")
+    if record["access_policy"] != "read-only":
+        raise UnifierError("a read-only FUSE source view must be registered read-only")
+    if cleanup_policy != "retain":
+        raise UnifierError("a read-only FUSE source view can never carry source-cleanup rights")
+    _canonical_root_uuid(source_view.get("view_uuid"))
+    from unifier.identity import validate_binding
+    validate_binding(source_view.get("environment_binding"))
+    mountpoint = schema.require_abs_path(
+        source_view.get("mountpoint"), "data root source_view mountpoint must be an absolute path")
+    if mountpoint != locator:
+        raise UnifierError("data root source_view mountpoint must equal the registered locator")
+
+
 def _validate_record(record) -> dict:
-    if not isinstance(record, dict):
-        raise UnifierError("data root record must be a JSON object")
+    schema.require_dict(record, "data root record must be a JSON object")
     missing = [key for key in REQUIRED_FIELDS if record.get(key) in (None, "")]
     if missing:
         raise UnifierError("data root record is missing fields: " + ", ".join(missing))
     version = record.get("schema_version")
-    if isinstance(version, bool) or not isinstance(version, int):
-        raise UnifierError("data root schema_version must be an integer")
-    if version != SCHEMA_VERSION:
-        raise UnifierError(
-            f"data root schema_version {version} is not supported "
-            f"(this build understands {SCHEMA_VERSION})")
+    schema.check_schema_version(
+        version, max_version=SCHEMA_VERSION, exact=True, label="data root",
+        range_message=(f"data root schema_version {version} is not supported "
+                       f"(this build understands {SCHEMA_VERSION})"))
     _canonical_root_uuid(record["root_uuid"])
     _choice(record["management_domain"], MANAGEMENT_DOMAINS, "management domain")
     _choice(record["backend"], BACKENDS, "backend")
     _choice(record["access_policy"], ACCESS_POLICIES, "access policy")
     cleanup_policy = record.get("cleanup_policy", "retain")
     _choice(cleanup_policy, CLEANUP_POLICIES, "cleanup policy")
-    if (cleanup_policy == "controlled"
-            and record["access_policy"] != "read-write"):
-        raise UnifierError(
-            "a controlled source-cleanup policy requires a read-write data root")
-    locator = record["locator"]
-    if (not isinstance(locator, str) or not locator.startswith("/")
-            or "\x00" in locator or "\n" in locator):
-        raise UnifierError("data root locator must be an absolute host path")
-    if os.path.normpath(locator) != locator:
-        raise UnifierError("data root locator must be a normalized absolute path")
+    if cleanup_policy == "controlled" and record["access_policy"] != "read-write":
+        raise UnifierError("a controlled source-cleanup policy requires a read-write data root")
+    locator = schema.require_abs_path(
+        record["locator"], "data root locator must be an absolute host path",
+        normalized=True, norm_message="data root locator must be a normalized absolute path")
     for key in ("root_dev", "root_ino"):
-        value = record.get(key)
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise UnifierError(f"data root {key} must be an integer")
+        schema.require_int(record, key, f"data root {key}")
     if "root_identity" in record:
         validate_identity(record["root_identity"])
-    if not isinstance(record.get("created_at"), str):
-        raise UnifierError("data root created_at must be a string")
-    source_view = record.get("source_view")
-    if source_view is not None:
-        if not isinstance(source_view, dict):
-            raise UnifierError("data root source_view must be an object")
-        if record["backend"] != "local-directory":
-            raise UnifierError(
-                "a read-only FUSE source view requires the local-directory backend")
-        if record["access_policy"] != "read-only":
-            raise UnifierError(
-                "a read-only FUSE source view must be registered read-only")
-        if cleanup_policy != "retain":
-            raise UnifierError(
-                "a read-only FUSE source view can never carry source-cleanup rights")
-        _canonical_root_uuid(source_view.get("view_uuid"))
-        from unifier.identity import validate_binding
-        validate_binding(source_view.get("environment_binding"))
-        mountpoint = source_view.get("mountpoint")
-        if (not isinstance(mountpoint, str) or not mountpoint.startswith("/")
-                or "\x00" in mountpoint or "\n" in mountpoint):
-            raise UnifierError(
-                "data root source_view mountpoint must be an absolute path")
-        if mountpoint != locator:
-            raise UnifierError(
-                "data root source_view mountpoint must equal the registered locator")
+    schema.require_str(record, "created_at", "data root created_at", allow_empty=True)
+    if record.get("source_view") is not None:
+        _validate_source_view(record["source_view"], record, cleanup_policy, locator)
     return record
 
 
@@ -153,12 +134,12 @@ class DataRootRegistry:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise UnifierError(f"data root registry is unreadable: {exc}") from exc
-        if not isinstance(payload, dict):
-            raise UnifierError("data root registry must be a JSON object")
+        schema.require_dict(payload, "data root registry must be a JSON object")
         version = payload.get("schema_version")
-        if isinstance(version, bool) or not isinstance(version, int) or version != SCHEMA_VERSION:
-            raise UnifierError(
-                f"data root registry schema_version {version!r} is not supported")
+        schema.check_schema_version(
+            version, max_version=SCHEMA_VERSION, exact=True,
+            type_message=f"data root registry schema_version {version!r} is not supported",
+            range_message=f"data root registry schema_version {version!r} is not supported")
         roots = payload.get("roots")
         if not isinstance(roots, list):
             raise UnifierError("data root registry roots must be a list")

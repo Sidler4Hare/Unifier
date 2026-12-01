@@ -9,7 +9,7 @@ from pathlib import Path
 import platform
 import shlex
 
-from unifier.catalog import PREPARED, resolve_target_contract
+from unifier.catalog import PREPARED, TARGET_OS_IDS, resolve_target_contract
 from unifier.errors import UnifierError
 
 
@@ -75,6 +75,23 @@ def compatibility_mode(config: dict) -> str:
     return "whitelist"
 
 
+def _x86_64_v2(cpuinfo: Path) -> bool:
+    # Linux exposes SSE3 as pni. Check every logical processor.
+    required = {"cx16", "lahf_lm", "popcnt", "pni", "ssse3", "sse4_1", "sse4_2"}
+    observed = False
+    try:
+        with cpuinfo.open(encoding="ascii") as source:
+            for line in source:
+                key, _, value = line.partition(":")
+                if key.strip() == "flags":
+                    if not required.issubset(value.split()):
+                        return False
+                    observed = True
+    except (OSError, UnicodeError):
+        return False
+    return observed
+
+
 def observe_host(os_release_path: Path | None = None) -> dict:
     """Observe without a shell, package changes, runtime calls or system writes."""
     if os_release_path is None:
@@ -99,6 +116,7 @@ def observe_host(os_release_path: Path | None = None) -> dict:
     return {
         "os_release": release, "system": platform.system(),
         "machine": platform.machine(), "libc": platform.libc_ver()[0],
+        "x86_64_v2": _x86_64_v2(Path("/proc/cpuinfo")),
         "ostree": Path("/run/ostree-booted").exists(),
         "transactional": any(Path(p).exists() for p in (
             "/usr/sbin/transactional-update", "/usr/bin/transactional-update")),
@@ -113,7 +131,7 @@ def classify_host(facts: dict) -> dict:
     for key in ("ID", "ID_LIKE", "VERSION_ID", "VARIANT_ID"):
         if not isinstance(release.get(key, ""), str):
             raise UnifierError(f"host os-release {key} must be a string")
-    for key in ("ostree", "transactional"):
+    for key in ("ostree", "transactional", "x86_64_v2"):
         if key in facts and not isinstance(facts[key], bool):
             raise UnifierError(f"host fact {key} must be a boolean")
     distro = release.get("ID", "")
@@ -143,6 +161,7 @@ def classify_host(facts: dict) -> dict:
         "package_format": group.get("package_format"),
         "system": facts.get("system"), "machine": facts.get("machine"),
         "libc": facts.get("libc"), "atomic": atomic,
+        "x86_64_v2": facts.get("x86_64_v2"),
         "admitted": not reasons, "reasons": reasons,
         "observation": facts.get("observation", "injected-facts"),
     }
@@ -161,7 +180,9 @@ def relationship_plan(facts: dict, target: str, raw: dict | None = None) -> dict
         relationship = "unsupported"
     elif host["family"] != guest_family:
         relationship = "cross-family"
-    elif host["id"] == {"debian13": "debian", "fedora44": "fedora", "arch": "arch"}[target]:
+        if target == "opensuse-leap161" and facts.get("x86_64_v2") is not True:
+            reasons.append("openSUSE Leap 16.1 requires observed x86-64-v2 CPU support")
+    elif host["id"] == TARGET_OS_IDS[target]:
         relationship = "same-distribution"
     else:
         relationship = "same-family"

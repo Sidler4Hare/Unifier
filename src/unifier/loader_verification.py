@@ -114,7 +114,7 @@ def verify_fixture_loading(service, env_id, fixture, *, user):
     expected = fixture.get('environment_binding')
     if expected != binding:
         raise UnifierError('loader fixture environment binding changed')
-    before = service._require_owned(record)
+    before = service.require_owned(record)
     if not before.running or before.container_id != binding['container_id']:
         raise UnifierError('loader fixture needs its exact already-running container')
     native = service.runtime.exec(binding['container_id'], argv,
@@ -122,8 +122,8 @@ def verify_fixture_loading(service, env_id, fixture, *, user):
         workdir=fixture['root'], env={'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'},
         capture=True, timeout=10)
     result = loading_result(fixture, native)
-    service._require_record_binding(service.store.load(env_id), binding)
-    after = service._require_owned(record)
+    service.require_record_binding(service.store.load(env_id), binding)
+    after = service.require_owned(record)
     if (after.container_id != binding['container_id'] or not after.running
             or after.started_at != before.started_at):
         raise UnifierError('loader fixture container changed during verification')

@@ -246,7 +246,7 @@ def _register(ctx, request, service, env_id, target, local_file, package_name,
         existing = None
     if existing is not None:
         if request.register_only:
-            service._validate_launch_binding(existing, record=record)
+            service.validate_launch_binding(existing, record=record)
         if not _launch_matches(existing, executable, full_argv):
             raise UnifierError(ctx.t("install.app_conflict", app=alias))
         launch = existing

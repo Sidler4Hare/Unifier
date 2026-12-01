@@ -23,8 +23,7 @@ class AccessError(UnifierError, ValueError):
     def __init__(self, code, message=None):
         if message is None:
             code, message = 'ACCESS_DELIVERY_FAILED', code
-        self.code = code
-        super().__init__(f'{code}: {message}')
+        super().__init__(f'{code}: {message}', code=code)
 
 
 def canonical_path(value) -> PurePosixPath:

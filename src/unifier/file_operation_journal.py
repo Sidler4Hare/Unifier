@@ -7,15 +7,15 @@ generic transaction framework.
 
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import json
 import os
 from pathlib import Path
 import stat
-from zoneinfo import ZoneInfo
 
+from unifier import schema
 from unifier.atomic_io import atomic_replace
+from unifier.clock import now_iso
 from unifier.errors import UnifierError
 from unifier.record_ids import validate_uuid
 
@@ -100,7 +100,7 @@ def _close_fds(*descriptors: int | None) -> None:
 
 
 def _now() -> str:
-    return dt.datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+    return now_iso()
 
 
 def _canonical_uuid(value, label: str) -> str:
@@ -215,21 +215,17 @@ def _require(record: dict, key: str, label: str):
 
 
 def _validate_plan_side(side, label: str) -> dict:
-    if not isinstance(side, dict):
-        raise UnifierError(f"{label} must be an object")
-    for key in ("root_uuid", "management_domain", "access_policy", "locator",
-                "relative_path"):
+    schema.require_dict(side, f"{label} must be an object")
+    for key in ("root_uuid", "management_domain", "access_policy", "locator", "relative_path"):
         _require(side, key, label)
     _canonical_uuid(side["root_uuid"], f"{label} root_uuid")
     _validate_relative(side["relative_path"], f"{label} relative_path")
-    if (not isinstance(side["locator"], str) or not side["locator"].startswith("/")
-            or "\x00" in side["locator"] or "\n" in side["locator"]):
-        raise UnifierError(f"{label} locator must be an absolute path")
-    if side["access_policy"] not in {"read-only", "read-write"}:
+    schema.require_abs_path(side["locator"], f"{label} locator must be an absolute path")
+    policy = side["access_policy"]
+    if policy not in {"read-only", "read-write"}:
         raise UnifierError(f"{label} has an unknown access policy")
     for key in ("root_dev", "root_ino"):
-        if isinstance(side.get(key), bool) or not isinstance(side.get(key), int):
-            raise UnifierError(f"{label} {key} must be an integer")
+        schema.require_int(side, key, f"{label} {key}")
     parent_parts = side.get("parent_parts")
     if parent_parts is None:
         # Early D journals/registry rows did not store the parent list.  It is
@@ -244,82 +240,72 @@ def _validate_plan_side(side, label: str) -> dict:
     return side
 
 
+def _validate_entry_name(value, message: str) -> None:
+    if not isinstance(value, str) or not value or "/" in value or "\x00" in value or value in {".", ".."}:
+        raise UnifierError(message)
+
+
+def _validate_quarantine_block(quarantine) -> None:
+    schema.require_dict(quarantine, "journal source_cleanup.quarantine must be an object")
+    if quarantine.get("dir_name") is not None:
+        _validate_entry_name(quarantine["dir_name"], "journal quarantine directory name is invalid")
+    entry = quarantine.get("entry_name")
+    if entry is not None and entry not in {"source"}:
+        raise UnifierError("journal quarantine entry name is invalid")
+    for key in ("dir_dev", "dir_ino", "captured_dev", "captured_ino", "captured_size"):
+        schema.opt_int(
+            quarantine, key,
+            message=f"journal quarantine {key} must be an integer or null")
+
+
 def _validate_cleanup_block(block) -> dict:
-    if not isinstance(block, dict):
-        raise UnifierError("journal source_cleanup must be an object")
+    schema.require_dict(block, "journal source_cleanup must be an object")
     for key in ("requested", "authorized", "performed"):
-        if key in block and not isinstance(block[key], bool):
-            raise UnifierError(f"journal source_cleanup.{key} must be a boolean")
-    mode = block.get("mode")
-    if mode is not None and mode not in {"retain", "controlled"}:
-        raise UnifierError("journal source_cleanup.mode is invalid")
-    policy = block.get("policy_snapshot")
-    if policy is not None and policy not in {"retain", "controlled"}:
-        raise UnifierError("journal source_cleanup.policy_snapshot is invalid")
-    quarantine = block.get("quarantine")
-    if quarantine is not None:
-        if not isinstance(quarantine, dict):
-            raise UnifierError("journal source_cleanup.quarantine must be an object")
-        name = quarantine.get("dir_name")
-        if name is not None and (
-                not isinstance(name, str) or not name or "/" in name
-                or "\x00" in name or name in {".", ".."}):
-            raise UnifierError("journal quarantine directory name is invalid")
-        entry = quarantine.get("entry_name")
-        if entry is not None and entry not in {"source"}:
-            raise UnifierError("journal quarantine entry name is invalid")
-        for key in ("dir_dev", "dir_ino", "captured_dev", "captured_ino",
-                    "captured_size"):
-            value = quarantine.get(key)
-            if value is not None and (
-                    isinstance(value, bool) or not isinstance(value, int)):
-                raise UnifierError(
-                    f"journal quarantine {key} must be an integer or null")
-    captured = block.get("captured")
-    if captured is not None and not isinstance(captured, dict):
-        raise UnifierError("journal source_cleanup.captured must be an object")
+        schema.opt_bool(block, key, f"journal source_cleanup.{key}")
+    for key in ("mode", "policy_snapshot"):
+        schema.opt_choice(
+            block, key, {"retain", "controlled"}, allow_none=True,
+            type_message=f"journal source_cleanup.{key} is invalid",
+            unknown_message=f"journal source_cleanup.{key} is invalid")
+    if block.get("quarantine") is not None:
+        _validate_quarantine_block(block["quarantine"])
+    if block.get("captured") is not None:
+        schema.require_dict(block["captured"], "journal source_cleanup.captured must be an object")
     return block
 
 
+def _validate_stage_block(stage) -> None:
+    schema.require_dict(stage, "journal stage must be an object")
+    if stage.get("name") is not None:
+        _validate_entry_name(stage["name"], "journal stage name is invalid")
+    schema.opt_str(stage, "nonce", "journal stage nonce", allow_empty=True, allow_none=True)
+    for key in ("dev", "ino", "size"):
+        schema.opt_int(stage, key, message=f"journal stage {key} must be an integer or null")
+
+
 def _validate_journal(record: dict) -> dict:
-    if not isinstance(record, dict):
-        raise UnifierError("file operation journal must be a JSON object")
+    schema.require_dict(record, "file operation journal must be a JSON object")
     version = record.get("schema_version")
-    if isinstance(version, bool) or not isinstance(version, int):
-        raise UnifierError("file operation journal schema_version must be an integer")
-    if version != SCHEMA_VERSION:
-        raise UnifierError(
-            f"file operation journal schema_version {version!r} is not supported "
-            f"(this build understands {SCHEMA_VERSION})")
+    schema.check_schema_version(
+        version, max_version=SCHEMA_VERSION, exact=True, label="file operation journal",
+        range_message=(f"file operation journal schema_version {version!r} is not supported "
+                       f"(this build understands {SCHEMA_VERSION})"))
     _canonical_uuid(_require(record, "operation_uuid", "journal"), "operation_uuid")
-    if record.get("operation") not in OPERATIONS:
-        raise UnifierError(f"unknown file operation: {record.get('operation')!r}")
-    if record.get("state") not in STATES:
-        raise UnifierError(f"unknown file operation state: {record.get('state')!r}")
+    schema.require_choice(
+        record, "operation", OPERATIONS,
+        type_message=f"unknown file operation: {record.get('operation')!r}",
+        unknown_message=f"unknown file operation: {record.get('operation')!r}")
+    schema.require_choice(
+        record, "state", STATES,
+        type_message=f"unknown file operation state: {record.get('state')!r}",
+        unknown_message=f"unknown file operation state: {record.get('state')!r}")
     _validate_plan_side(record.get("source"), "journal source")
     _validate_plan_side(record.get("target"), "journal target")
-    stage = record.get("stage")
-    if not isinstance(stage, dict):
-        raise UnifierError("journal stage must be an object")
-    if stage.get("name") is not None:
-        name = stage["name"]
-        if (not isinstance(name, str) or not name or "/" in name
-                or "\x00" in name or name in {".", ".."}):
-            raise UnifierError("journal stage name is invalid")
-    if stage.get("nonce") is not None and not isinstance(stage["nonce"], str):
-        raise UnifierError("journal stage nonce must be a string")
-    for key in ("dev", "ino", "size"):
-        value = stage.get(key)
-        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
-            raise UnifierError(f"journal stage {key} must be an integer or null")
-    if not isinstance(record.get("published"), dict):
-        raise UnifierError("journal published must be an object")
-    if not isinstance(record.get("registry"), dict):
-        raise UnifierError("journal registry must be an object")
-    if "execution" in record and not isinstance(record["execution"], dict):
-        raise UnifierError("journal execution must be an object")
-    if not isinstance(record.get("capabilities"), dict):
-        raise UnifierError("journal capabilities must be an object")
+    _validate_stage_block(record.get("stage"))
+    for key in ("published", "registry", "capabilities"):
+        schema.require_dict(record.get(key), f"journal {key} must be an object")
+    if "execution" in record:
+        schema.require_dict(record["execution"], "journal execution must be an object")
     if "source_cleanup" in record:
         _validate_cleanup_block(record["source_cleanup"])
     if not isinstance(record.get("unsupported"), list):
@@ -327,43 +313,33 @@ def _validate_journal(record: dict) -> dict:
     if record.get("state") in CLEANUP_STATES:
         block = record.get("source_cleanup")
         if not isinstance(block, dict) or block.get("authorized") is not True:
-            raise UnifierError(
-                "a cleanup-state journal has no pinned source-cleanup authorization")
-    if not isinstance(record.get("created_at"), str) or not isinstance(
-            record.get("updated_at"), str):
+            raise UnifierError("a cleanup-state journal has no pinned source-cleanup authorization")
+    if not isinstance(record.get("created_at"), str) or not isinstance(record.get("updated_at"), str):
         raise UnifierError("journal timestamps must be strings")
     return record
 
 
 def _validate_registry_record(record: dict) -> dict:
-    if not isinstance(record, dict):
-        raise UnifierError("file operation registry record must be an object")
-    version = record.get("schema_version")
-    if isinstance(version, bool) or not isinstance(version, int):
-        raise UnifierError("file operation registry schema_version must be an integer")
-    if version != REGISTRY_SCHEMA_VERSION:
-        raise UnifierError(
-            f"file operation registry schema_version {version!r} is not supported")
-    _canonical_uuid(_require(record, "operation_uuid", "registry record"),
-                    "operation_uuid")
-    if record.get("operation") not in OPERATIONS:
-        raise UnifierError("registry record has an unknown operation")
+    schema.require_dict(record, "file operation registry record must be an object")
+    schema.check_schema_version(
+        record.get("schema_version"), max_version=REGISTRY_SCHEMA_VERSION,
+        exact=True, label="file operation registry")
+    _canonical_uuid(_require(record, "operation_uuid", "registry record"), "operation_uuid")
+    schema.require_choice(
+        record, "operation", OPERATIONS,
+        type_message="registry record has an unknown operation",
+        unknown_message="registry record has an unknown operation")
     _validate_plan_side(record.get("source"), "registry source")
     _validate_plan_side(record.get("target"), "registry target")
-    published = record.get("published")
-    if not isinstance(published, dict):
-        raise UnifierError("registry published must be an object")
+    published = schema.require_dict(record.get("published"), "registry published must be an object")
     for key in ("dev", "ino", "size"):
-        if isinstance(published.get(key), bool) or not isinstance(published.get(key), int):
-            raise UnifierError(f"registry published {key} must be an integer")
+        schema.require_int(published, key, f"registry published {key}")
     sha = published.get("sha256")
     if not isinstance(sha, str) or len(sha) != 64:
         raise UnifierError("registry published sha256 must be 64 hex digits")
     for key in ("registered_at", "management_domain"):
-        if not isinstance(record.get(key), str) or not record[key]:
-            raise UnifierError(f"registry record {key} must be a non-empty string")
-    if not isinstance(record.get("provenance"), dict):
-        raise UnifierError("registry provenance must be an object")
+        schema.require_str(record, key, f"registry record {key}")
+    schema.require_dict(record.get("provenance"), "registry provenance must be an object")
     return record
 
 

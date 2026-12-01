@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preparation commands for the Debian 13 / Fedora 44 / Arch laboratory.
+"""Preparation commands for the pinned Linux guest images.
 
 Uses Python 3.11+, rootless Podman and Skopeo. Images are resolved to the exact
 linux/amd64 manifest before pulling. This is preparation tooling, not the v1
@@ -357,7 +357,7 @@ def main():
     p.set_defaults(func=lock_images)
     p = sub.add_parser("pull", help="Pull only the selected locked images into rootless Podman")
     p.add_argument("--target", action="append", default=[],
-                   help="debian13, fedora44 or arch; repeatable; default admitted cross-family targets")
+                   help="target from config/targets.toml; repeatable; default admitted cross-family targets")
     p.add_argument("--output", type=Path)
     p.set_defaults(func=pull_images)
     p = sub.add_parser("smoke", help="Verify identity, native package inventories and shared files")

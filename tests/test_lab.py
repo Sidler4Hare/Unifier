@@ -58,8 +58,8 @@ class ExecutionBoundaryContracts(unittest.TestCase):
             with self.subTest(distro=distro), \
                     patch("unifier.compatibility.observe_host", return_value=host(distro)):
                 selected, excluded = lab.admitted_targets(lab.targets())
-                self.assertEqual(selected, expected)
-                self.assertEqual(set(excluded), set(lab.targets()["targets"]) - set(expected))
+                self.assertEqual(selected, [*expected, "opensuse-leap161"])
+                self.assertEqual(set(excluded), set(lab.targets()["targets"]) - set(selected))
 
     def test_explicit_same_family_pull_is_refused_before_runtime_or_download(self):
         from types import SimpleNamespace

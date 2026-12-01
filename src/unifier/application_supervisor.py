@@ -122,14 +122,7 @@ def descendants(root_pid):
     return [entries[pid] for pid in owned - {root_pid} if not entries[pid]['zombie']]
 
 
-def run(root, token, control_fd, argv, *, exit_policy='wait'):
-    global READY_SENT
-    if exit_policy not in ('wait', 'stop-children'):
-        raise ValueError('invalid application exit policy')
-    if not argv:
-        raise ValueError('application argv is empty')
-    if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
-        raise RuntimeError('pidfd application control is unavailable')
+def _enable_subreaper_session(control_fd) -> int | None:
     libc = ctypes.CDLL(None, use_errno=True)
     enabled = ctypes.c_int()
     if (libc.prctl(36, 1, 0, 0, 0) != 0
@@ -149,6 +142,126 @@ def run(root, token, control_fd, argv, *, exit_policy='wait'):
             # PR_SET_CHILD_SUBREAPER is not inherited by fork.
             if libc.prctl(36, 1, 0, 0, 0) != 0:
                 raise RuntimeError('child supervisor could not enable subreaper')
+    return None
+
+
+def _register_receipt_and_ready(fd: int, name: str, identity: dict, token: str,
+                                exit_policy: str, control_fd: int) -> dict:
+    global READY_SENT
+    payload = {**{k: identity[k] for k in ('pid', 'start', 'pgrp', 'sid')},
+               'token': token, 'ownership': 'subreaper-v1', 'state': 'starting',
+               'all_children_reaped': False, 'exit_policy': exit_policy}
+    # Never reuse a token or overwrite another execution's terminal proof.
+    try:
+        old = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    except FileNotFoundError:
+        pass
+    else:
+        os.close(old)
+        raise RuntimeError('application token already exists')
+    write_receipt(fd, name, payload)
+    READY_SENT = True
+    os.write(control_fd, ('READY pid=%d start=%d pgrp=%d sid=%d token=%s\n' %
+             (identity['pid'], identity['start'], identity['pgrp'], identity['sid'], token)).encode())
+    os.close(control_fd)
+    return payload
+
+
+def _spawn_supervised_child(fd: int, argv: list[str]) -> int:
+    child = os.fork()
+    if child == 0:
+        os.close(fd)
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, signal.SIG_DFL)
+        try:
+            os.execvp(argv[0], argv)
+        except OSError as exc:
+            sys.stderr.write('application exec failed: %s\n' % exc)
+            os._exit(127)
+    return child
+
+
+def _signal_all_descendants(pending: dict) -> None:
+    number = (signal.SIGKILL if time.monotonic() - pending['at'] >= 10
+              else pending['signal'])
+    for item in descendants(os.getpid()):
+        try:
+            signal_exact(item['pid'], item['start'], number)
+        except ProcessLookupError:
+            pass
+
+
+def _terminate_children_on_main_exit(payload: dict, fd: int, name: str,
+                                     cleanup_at: float | None, terminated: set) -> float | None:
+    # Explicit foreground contract only. Default launchers may
+    # intentionally exit before their UI and must keep waiting.
+    owned = descendants(os.getpid())
+    if owned and cleanup_at is None:
+        cleanup_at = time.monotonic()
+        payload.update(cleanup_reason='main-exit', cleanup_signal=signal.SIGTERM,
+                       cleanup_escalated=False)
+        write_receipt(fd, name, payload)
+    for item in owned:
+        number = (signal.SIGKILL if time.monotonic() - cleanup_at >= 10
+                  else signal.SIGTERM)
+        key = (item['pid'], item['start'])
+        if number == signal.SIGTERM and key in terminated:
+            continue
+        try:
+            if signal_exact(item['pid'], item['start'], number):
+                terminated.add(key)
+                if number == signal.SIGKILL and not payload['cleanup_escalated']:
+                    payload['cleanup_escalated'] = True
+                    write_receipt(fd, name, payload)
+        except ProcessLookupError:
+            pass
+    return cleanup_at
+
+
+def _reap_loop(fd: int, name: str, payload: dict, child: int,
+               pending: dict, exit_policy: str) -> int:
+    main_code = None
+    cleanup_at = None
+    terminated: set = set()
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            # The only normal terminal proof: no children remain after
+            # every adopted descendant has also been reaped.
+            code = main_code if main_code is not None else 125
+            if code == 0 and payload.get('cleanup_escalated'):
+                code = 125
+            payload.update(state='exited', all_children_reaped=True,
+                           exit_code=code, delivered_signal=pending['signal'])
+            write_receipt(fd, name, payload)
+            return payload['exit_code']
+        if pid:
+            if pid == child:
+                main_code = os.waitstatus_to_exitcode(status)
+                if main_code < 0:
+                    main_code = 128 - main_code
+                payload.update(main_exited=True, main_exit_code=main_code)
+                write_receipt(fd, name, payload)
+            continue
+        if pending['signal'] is not None:
+            _signal_all_descendants(pending)
+        elif exit_policy == 'stop-children' and main_code is not None:
+            cleanup_at = _terminate_children_on_main_exit(
+                payload, fd, name, cleanup_at, terminated)
+        time.sleep(.05)
+
+
+def run(root, token, control_fd, argv, *, exit_policy='wait'):
+    if exit_policy not in ('wait', 'stop-children'):
+        raise ValueError('invalid application exit policy')
+    if not argv:
+        raise ValueError('application argv is empty')
+    if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
+        raise RuntimeError('pidfd application control is unavailable')
+    early_exit = _enable_subreaper_session(control_fd)
+    if early_exit is not None:
+        return early_exit
     identity = process(os.getpid())
     if identity is None:
         raise RuntimeError('supervisor identity unavailable')
@@ -159,92 +272,12 @@ def run(root, token, control_fd, argv, *, exit_policy='wait'):
             pending.update(signal=number, at=time.monotonic())
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, requested)
-    payload = {**{k: identity[k] for k in ('pid', 'start', 'pgrp', 'sid')},
-               'token': token, 'ownership': 'subreaper-v1', 'state': 'starting',
-               'all_children_reaped': False, 'exit_policy': exit_policy}
     try:
-        # Never reuse a token or overwrite another execution's terminal proof.
-        try:
-            old = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-        except FileNotFoundError:
-            pass
-        else:
-            os.close(old)
-            raise RuntimeError('application token already exists')
-        write_receipt(fd, name, payload)
-        READY_SENT = True
-        os.write(control_fd, ('READY pid=%d start=%d pgrp=%d sid=%d token=%s\n' %
-                 (identity['pid'], identity['start'], identity['pgrp'], identity['sid'], token)).encode())
-        os.close(control_fd)
-        child = os.fork()
-        if child == 0:
-            os.close(fd)
-            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                signal.signal(number, signal.SIG_DFL)
-            try:
-                os.execvp(argv[0], argv)
-            except OSError as exc:
-                sys.stderr.write('application exec failed: %s\n' % exc)
-                os._exit(127)
+        payload = _register_receipt_and_ready(fd, name, identity, token, exit_policy, control_fd)
+        child = _spawn_supervised_child(fd, argv)
         payload['state'] = 'running'
         write_receipt(fd, name, payload)
-        main_code = None
-        cleanup_at = None
-        terminated = set()
-        while True:
-            try:
-                pid, status = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
-                # The only normal terminal proof: no children remain after
-                # every adopted descendant has also been reaped.
-                code = main_code if main_code is not None else 125
-                if code == 0 and payload.get('cleanup_escalated'):
-                    code = 125
-                payload.update(state='exited', all_children_reaped=True,
-                               exit_code=code,
-                               delivered_signal=pending['signal'])
-                write_receipt(fd, name, payload)
-                return payload['exit_code']
-            if pid:
-                if pid == child:
-                    main_code = os.waitstatus_to_exitcode(status)
-                    if main_code < 0:
-                        main_code = 128 - main_code
-                    payload.update(main_exited=True, main_exit_code=main_code)
-                    write_receipt(fd, name, payload)
-                continue
-            if pending['signal'] is not None:
-                number = (signal.SIGKILL if time.monotonic() - pending['at'] >= 10
-                          else pending['signal'])
-                for item in descendants(os.getpid()):
-                    try:
-                        signal_exact(item['pid'], item['start'], number)
-                    except ProcessLookupError:
-                        pass
-            elif exit_policy == 'stop-children' and main_code is not None:
-                # Explicit foreground contract only. Default launchers may
-                # intentionally exit before their UI and must keep waiting.
-                owned = descendants(os.getpid())
-                if owned and cleanup_at is None:
-                    cleanup_at = time.monotonic()
-                    payload.update(cleanup_reason='main-exit', cleanup_signal=signal.SIGTERM,
-                                   cleanup_escalated=False)
-                    write_receipt(fd, name, payload)
-                for item in owned:
-                    number = (signal.SIGKILL if time.monotonic() - cleanup_at >= 10
-                              else signal.SIGTERM)
-                    key = (item['pid'], item['start'])
-                    if number == signal.SIGTERM and key in terminated:
-                        continue
-                    try:
-                        if signal_exact(item['pid'], item['start'], number):
-                            terminated.add(key)
-                            if number == signal.SIGKILL and not payload['cleanup_escalated']:
-                                payload['cleanup_escalated'] = True
-                                write_receipt(fd, name, payload)
-                    except ProcessLookupError:
-                        pass
-            time.sleep(.05)
+        return _reap_loop(fd, name, payload, child, pending, exit_policy)
     finally:
         os.close(fd)
 

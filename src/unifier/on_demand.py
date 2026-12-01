@@ -298,26 +298,70 @@ def start_bridge(record, bridge=None, *, file_delivery=False, mounts=()):
         raise
 
 
+def _reuse_file_delivery(existing, directory: Path, shares) -> bool:
+    if not (isinstance(existing, dict) and existing.get('socket') == str(directory / 'files-bus')
+            and _bridge_alive(existing)):
+        return False
+    if existing.get('protocol_version') != PROTOCOL_VERSION:
+        raise UnifierError('active file access bridge uses an older protocol; finish its application leases before relaunching')
+    if existing.get('shares') != [list(item) for item in shares]:
+        raise UnifierError('Portal delivery shares changed during an active lease')
+    return True
+
+
+def _assert_access_state_unmounted(root: Path, mounts) -> None:
+    state_directory = AccessStore(root).directory
+    for source, _target, _rw, kind in mounts:
+        if kind == 'bind' and state_directory.is_relative_to(Path(source)):
+            raise UnifierError('file access policy and grant ledger must not be exposed by a guest mount')
+
+
+def _wait_file_delivery_ready(read_fd: int, process, entry: dict,
+                              directory: Path, socket: Path) -> dict | None:
+    deadline = time.monotonic() + BRIDGE_READY_SECONDS
+    pending = b''
+    try:
+        while time.monotonic() < deadline and process.poll() is None:
+            if not select.select([read_fd], [], [], .02)[0]:
+                continue
+            block = os.read(read_fd, 4097 - len(pending))
+            if not block:
+                break
+            pending += block
+            if len(pending) > 4096:
+                break
+            if b'\n' in pending:
+                value = json.loads(pending)
+                selected = Path(value.get('selection_directory', ''))
+                ident = value.get('selection_identity')
+                if (value.get('protocol_version') == PROTOCOL_VERSION
+                        and value.get('pid') == entry['pid'] and value.get('stamp') == entry['stamp']
+                        and value.get('lease_id') == entry['grant_lease'] and selected.parent == directory
+                        and selected.name.startswith('selected-') and isinstance(ident, list)
+                        and len(ident) == 2 and socket.is_socket()):
+                    info = selected.lstat()
+                    if stat.S_ISDIR(info.st_mode) and ident == [info.st_dev, info.st_ino]:
+                        return value
+                break
+    except (OSError, ValueError, TypeError):
+        pass
+    finally:
+        os.close(read_fd)
+    return None
+
+
 def _start_file_delivery(record, current, mounts):
     settings = record['desktop']['portal_proxy']
     directory = Path(settings['directory'])
     shares = verified_shares(record, mounts)
     existing = current.get('file_delivery')
-    if (isinstance(existing, dict) and existing.get('socket') == str(directory / 'files-bus')
-            and _bridge_alive(existing)):
-        if existing.get('protocol_version') != PROTOCOL_VERSION:
-            raise UnifierError('active file access bridge uses an older protocol; finish its application leases before relaunching')
-        if existing.get('shares') != [list(item) for item in shares]:
-            raise UnifierError('Portal delivery shares changed during an active lease')
+    if _reuse_file_delivery(existing, directory, shares):
         return current
     if existing is not None:
         _stop_file_delivery(existing, directory)
     root = directory.parent.parent.parent
     binding = binding_for(record)
-    state_directory = AccessStore(root).directory
-    for source, _target, _rw, kind in mounts:
-        if kind == 'bind' and state_directory.is_relative_to(Path(source)):
-            raise UnifierError('file access policy and grant ledger must not be exposed by a guest mount')
+    _assert_access_state_unmounted(root, mounts)
     grant_lease = uuid.uuid4().hex
     socket = directory / 'files-bus'
     socket.unlink(missing_ok=True)
@@ -347,36 +391,7 @@ def _start_file_delivery(record, current, mounts):
              'audit': str(audit), 'shares': [list(item) for item in shares],
              'protocol_version': PROTOCOL_VERSION, 'grant_lease': grant_lease,
              'environment_binding': binding}
-    deadline = time.monotonic() + BRIDGE_READY_SECONDS
-    ready_record = None
-    pending = b''
-    try:
-        while time.monotonic() < deadline and process.poll() is None:
-            if not select.select([read_fd], [], [], .02)[0]:
-                continue
-            block = os.read(read_fd, 4097 - len(pending))
-            if not block:
-                break
-            pending += block
-            if len(pending) > 4096:
-                break
-            if b'\n' in pending:
-                value = json.loads(pending)
-                selected = Path(value.get('selection_directory', ''))
-                ident = value.get('selection_identity')
-                if (value.get('protocol_version') == PROTOCOL_VERSION
-                        and value.get('pid') == entry['pid'] and value.get('stamp') == entry['stamp']
-                        and value.get('lease_id') == grant_lease and selected.parent == directory
-                        and selected.name.startswith('selected-') and isinstance(ident, list)
-                        and len(ident) == 2 and socket.is_socket()):
-                    info = selected.lstat()
-                    if stat.S_ISDIR(info.st_mode) and ident == [info.st_dev, info.st_ino]:
-                        ready_record = value
-                break
-    except (OSError, ValueError, TypeError):
-        pass
-    finally:
-        os.close(read_fd)
+    ready_record = _wait_file_delivery_ready(read_fd, process, entry, directory, socket)
     if ready_record is None:
         _terminate(entry['pid'], entry['stamp'], entry['socket'])
         raise UnifierError(f'Portal selected-file delivery did not become ready; see {audit}')
@@ -480,10 +495,10 @@ class LaunchGroup:
                 # The supervisor must not start a same-name replacement environment
                 # and only discover the stale binding later in exec_app.
                 launch = self.service.show_app(app_id)
-                self.service._require_app_execution(
+                self.service.require_app_execution(
                     launch, app_instance_uuid=expected_app_instance_uuid,
                     execution_fingerprint=expected_execution_fingerprint)
-                binding = self.service._validate_launch_binding(launch, record=record)
+                binding = self.service.validate_launch_binding(launch, record=record)
                 preflight_picker(record, launch)
                 expected_app = {
                     "app_id": app_id,
@@ -492,11 +507,11 @@ class LaunchGroup:
                 }
             else:
                 validate_binding(expected_binding)
-                self.service._require_record_binding(record, expected_binding)
+                self.service.require_record_binding(record, expected_binding)
                 binding = expected_binding
             if validate is not None:
                 validate(record)
-            info = self.service._require_owned(record)
+            info = self.service.require_owned(record)
             if not state['leases']:
                 state['auto_stop'] = self._inherits_auto_stop(state, info) or not info.running
                 state['container_id'] = info.container_id
@@ -507,7 +522,7 @@ class LaunchGroup:
             if portal_picker:
                 if managed:
                     try:
-                        self.service._resolve_managed_portal_mount(record)
+                        self.service.resolve_managed_portal_mount(record)
                     except (OSError, ValueError) as exc:
                         raise UnifierError(f'cannot prepare the Portal bridge for {self.env_id}: {exc}') from exc
                 bridge = start_bridge(record, bridge, file_delivery=True, mounts=info.mounts)
@@ -545,7 +560,7 @@ class LaunchGroup:
                 finally:
                     self.save(state)
                 raise
-            info = self.service._require_owned(self.service.store.load(self.env_id))
+            info = self.service.require_owned(self.service.store.load(self.env_id))
             if (had_leases and state.get('auto_stop')
                     and state.get('container_started_at') != info.started_at):
                 state['auto_stop'] = False
@@ -569,8 +584,8 @@ class LaunchGroup:
             entry = state['leases'].get(token)
             if entry is None or not isinstance(entry.get('execution'), dict):
                 raise UnifierError('application execution lease is missing')
-            self.service._require_record_binding(self.service.store.load(self.env_id),
-                                                 entry['environment_binding'])
+            self.service.require_record_binding(self.service.store.load(self.env_id),
+                                                entry['environment_binding'])
             entry['execution'].update(updates)
             self.save(state)
 
@@ -598,8 +613,8 @@ class LaunchGroup:
                 raise UnifierError('application termination is unverified; recover this lease')
             if execution:
                 record = self.service.store.load(self.env_id)
-                self.service._require_record_binding(record, entry['environment_binding'])
-                info = self.service._require_owned(record)
+                self.service.require_record_binding(record, entry['environment_binding'])
+                info = self.service.require_owned(record)
                 if info.container_id != entry['environment_binding']['container_id']:
                     raise UnifierError('application lease container changed; recovery required')
             state['leases'].pop(token, None)
@@ -615,7 +630,7 @@ class LaunchGroup:
         record = None
         try:
             record = self.service.store.load(self.env_id)
-            info = self.service._require_owned(record)
+            info = self.service.require_owned(record)
         except UnifierError:
             info = None
         try:
@@ -651,7 +666,7 @@ def managed_open(service, app_id, extra, *, expected_app_instance_uuid=None,
             integration_uuid, app_id=app_id, project_uuid=project_uuid,
             app_instance_uuid=expected_app_instance_uuid,
             execution_fingerprint=expected_execution_fingerprint)
-    service._validate_launch_binding(launch)
+    service.validate_launch_binding(launch)
     origin = launch.get('package_origin')
     if origin and origin['target'] != service.store.load(launch['environment_id'])['target']:
         raise UnifierError('recorded package target differs from the application environment')
@@ -677,10 +692,10 @@ def managed_exec(service, app_id, argv, *, workdir=None,
     group owns it. A detached-worker variant for file open is not implemented.
     """
     launch = service.show_app(app_id)
-    service._require_app_execution(
+    service.require_app_execution(
         launch, app_instance_uuid=expected_app_instance_uuid,
         execution_fingerprint=expected_execution_fingerprint)
-    service._validate_launch_binding(launch)
+    service.validate_launch_binding(launch)
     group = LaunchGroup(service, launch["environment_id"])
     from unifier.application_leases import execute_application
     return execute_application(group, app_id, argv, workdir=workdir, pins={

@@ -10,6 +10,7 @@ from unifier.bridge_protocol import (
     ACTION_ID_RE, ERROR_MESSAGE_CHARS, BridgeError, copy_json,
     is_canonical_uuid, strict_dumps,
 )
+from unifier import schema
 from unifier.errors import UnifierError
 from unifier.json_records import JsonRecordCollection
 from unifier.process_identity import process_stamp
@@ -43,11 +44,12 @@ def _json_safe(value, depth: int = 0) -> bool:
 
 def validate_request_record(record) -> dict:
     """Validate one persisted request/receipt record."""
-    if not isinstance(record, dict):
-        raise UnifierError("request record must be a JSON object")
+    schema.require_dict(record, "request record must be a JSON object")
     version = record.get("schema_version")
-    if isinstance(version, bool) or not isinstance(version, int) or version != SCHEMA_VERSION:
-        raise UnifierError(f"request schema_version {version!r} is not supported")
+    schema.check_schema_version(
+        version, max_version=SCHEMA_VERSION, exact=True,
+        type_message=f"request schema_version {version!r} is not supported",
+        range_message=f"request schema_version {version!r} is not supported")
     for key, label in (("request_uuid", "request"), ("origin_session_uuid", "origin")):
         if not is_canonical_uuid(record.get(key)):
             raise UnifierError(f"request {label} must be a canonical lowercase UUID")
@@ -55,8 +57,9 @@ def validate_request_record(record) -> dict:
     if not isinstance(action_id, str) or ACTION_ID_RE.fullmatch(action_id) is None:
         raise UnifierError("request action_id is invalid")
     state = record.get("state")
-    if state not in REQUEST_STATES:
-        raise UnifierError(f"unknown request state: {state!r}")
+    schema.check_choice(state, REQUEST_STATES, "request state",
+                        type_message=f"unknown request state: {state!r}",
+                        unknown_message=f"unknown request state: {state!r}")
     for key in ("claimed_at", "expires_at"):
         value = record.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -70,9 +73,10 @@ def validate_request_record(record) -> dict:
     receipt = record.get("receipt")
     if receipt is not None and (not isinstance(receipt, dict) or not _json_safe(receipt)):
         raise UnifierError("request receipt must be a bounded JSON object")
-    error = record.get("error")
-    if error is not None and (not isinstance(error, str) or not error
-                              or len(error) > ERROR_MESSAGE_CHARS + 3):
+    error = schema.opt_str(
+        record, "error", allow_empty=False, allow_none=True,
+        message="request error must be a bounded string or null")
+    if error is not None and len(error) > ERROR_MESSAGE_CHARS + 3:
         raise UnifierError("request error must be a bounded string or null")
     return record
 

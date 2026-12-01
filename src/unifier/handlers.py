@@ -17,6 +17,15 @@ from unifier.record_ids import validate_uuid
 from unifier.identity import validate_binding
 from unifier.json_records import JsonRecordCollection
 from unifier.projects import INTENTS
+from unifier.schema import (
+    check_choice,
+    check_schema_version,
+    require_choice,
+    require_dict,
+    require_sha256,
+    require_str,
+    require_str_list,
+)
 
 
 SCHEMA_VERSION = 1
@@ -24,7 +33,6 @@ PROVIDERS = {"environment-app"}
 SAVE_CAPABILITIES = {"explicit-path", "dialog-adapter", "unknown"}
 FILE_MODES = {"append", "template"}
 ALIAS = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
-HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 FILE_TOKEN = "{file}"
 
 
@@ -43,11 +51,7 @@ def _validate_alias(alias) -> str | None:
 
 
 def _choice(value, allowed, label: str) -> str:
-    if not isinstance(value, str):
-        raise UnifierError(f"handler {label} must be a string")
-    if value not in allowed:
-        raise UnifierError(f"unknown handler {label}: {value!r}")
-    return value
+    return check_choice(value, allowed, f"handler {label}")
 
 
 def execution_fingerprint(launch: dict) -> str:
@@ -77,20 +81,15 @@ def execution_fingerprint(launch: dict) -> str:
 
 
 def validate_file_argument(value) -> dict:
-    if not isinstance(value, dict):
-        raise UnifierError("handler file_argument must be an object")
-    mode = value.get("mode")
-    if not isinstance(mode, str):
-        raise UnifierError("handler file_argument mode must be a string")
-    if mode not in FILE_MODES:
-        raise UnifierError(f"unknown handler file_argument mode: {mode!r}")
+    require_dict(value, "handler file_argument must be an object")
+    mode = require_choice(value, "mode", FILE_MODES, "handler file_argument mode")
     if mode == "append":
         return {"mode": "append"}
-    template = value.get("argv")
-    if not isinstance(template, list) or not template:
-        raise UnifierError("handler template argv must be a non-empty list")
-    if any(not isinstance(item, str) or not item for item in template):
-        raise UnifierError("handler template argv entries must be non-empty strings")
+    template = require_str_list(
+        value, "argv", "handler template argv must be a non-empty list",
+        allow_empty_list=False, allow_empty_item=False,
+        item_message="handler template argv entries must be non-empty strings",
+    )
     # First version: {file} is one complete argv element, never concatenated
     # into a flag, shell command or larger string.
     token_elements = [item for item in template if item == FILE_TOKEN]
@@ -110,26 +109,23 @@ def _file_argument(argv_template) -> dict:
 
 
 def validate_handler_record(record) -> dict:
-    if not isinstance(record, dict):
-        raise UnifierError("handler record must be a JSON object")
-    version = record.get("schema_version")
-    if isinstance(version, bool) or not isinstance(version, int) or version != SCHEMA_VERSION:
-        raise UnifierError(f"handler schema_version {version!r} is not supported")
+    require_dict(record, "handler record must be a JSON object")
+    check_schema_version(record.get("schema_version"), max_version=SCHEMA_VERSION, label="handler", exact=True)
     _canonical_uuid(record.get("handler_uuid"), "handler_uuid")
     _validate_alias(record.get("alias"))
     _choice(record.get("intent"), INTENTS, "intent")
     _choice(record.get("provider"), PROVIDERS, "provider")
-    if not isinstance(record.get("app_id"), str) or not record["app_id"]:
-        raise UnifierError("handler app_id must be a non-empty string")
+    require_str(record, "app_id", message="handler app_id must be a non-empty string")
     _canonical_uuid(record.get("app_instance_uuid"), "app_instance_uuid")
     validate_binding(record.get("app_binding"))
-    fingerprint = record.get("execution_fingerprint")
-    if not isinstance(fingerprint, str) or not HEX64.fullmatch(fingerprint):
-        raise UnifierError("handler execution_fingerprint must be 64 lowercase hex digits")
+    require_sha256(
+        record.get("execution_fingerprint"),
+        "handler execution_fingerprint must be 64 lowercase hex digits",
+    )
     validate_file_argument(record.get("file_argument"))
     _choice(record.get("save_capability"), SAVE_CAPABILITIES, "save_capability")
-    if not isinstance(record.get("created_at"), str) or not isinstance(record.get("updated_at"), str):
-        raise UnifierError("handler timestamps must be strings")
+    for key in ("created_at", "updated_at"):
+        require_str(record, key, allow_empty=True, message="handler timestamps must be strings")
     return record
 
 

@@ -143,10 +143,15 @@ class Fixture:
         return Path('/sys/bus/pci/devices') / self.pci
 
 
+_HARDWARE_FIXTURE_ROOT = Path(os.environ.get(
+    'UNIFIER_HARDWARE_FIXTURE_ROOT',
+    str(Path.home() / '文档/多兼容linux机'),
+))
+
 FIXTURES = {
     'intel': Fixture(
         'omg', 1000, 'debian13',
-        Path('/home/omg/文档/多兼容linux机/.lab/hardware-v008-drm-20261115a/environment'),
+        _HARDWARE_FIXTURE_ROOT / '.lab/hardware-v008-drm-20261115a/environment',
         'ml-a158811c-debian13', 'unifier-tests.slice', 'docker.io/library/debian',
         '918311b7b6c4c6f68b232ba516584925f6c78ad82b6fd534b98979df6438e483',
         '567e3c17b188e21cd42aa5e1c55e16d8270f880ed8ea321dbd40f993467efc4c',
@@ -164,7 +169,7 @@ FIXTURES = {
 FIXTURES['arch-intel'] = replace(
     FIXTURES['intel'],
     env_id='arch',
-    root=Path('/home/omg/文档/多兼容linux机/.lab/hardware-v008-arch-20261117a/environment'),
+    root=_HARDWARE_FIXTURE_ROOT / '.lab/hardware-v008-arch-20261117a/environment',
     name='ml-dce69f86-arch',
     registry='docker.io/library/archlinux',
     manifest='363129b67b2bc6c5a634f8fb4961a7e2eba213a2ec075d159127b1260290a722',

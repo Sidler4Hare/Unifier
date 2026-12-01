@@ -405,6 +405,9 @@ class AgentBridge:
         finally:
             self.close()
 
+    def request_stop(self) -> None:
+        self._stopping = True
+
     def stop(self) -> None:
         """Stop accepting and attempt the precise wrap-up of unresolved runs.
 
@@ -1071,7 +1074,7 @@ def main(argv=None, *, service_factory=None) -> int:
             print(json.dumps(result, ensure_ascii=False))
             return 1 if any(row['action'] != 'recovered' for row in result) else 0
         def stop_requested(_number, _frame):
-            bridge._stopping = True
+            bridge.request_stop()
         for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             handlers[number] = signal.signal(number, stop_requested)
         path = bridge.bind()

@@ -149,55 +149,63 @@ class Client:
             self.close()
         return False
 
+    def _handle_hello(self, message) -> None:
+        if self.hello:
+            self.fail(message, 'Hello already completed')
+            return
+        self.hello = True
+        reply = Gio.DBusMessage.new_method_reply(message)
+        reply.set_sender(BUS)
+        reply.set_body(GLib.Variant('(s)', (self.up.get_unique_name(),)))
+        self.down.send_message(reply, Gio.DBusSendMessageFlags.NONE)
+
+    def _prepare_chooser_request(self, message) -> tuple[dict | None, bool]:
+        if len(self.requests) >= 16 or self.relay.busy >= 16 or len(self.expired_paths) >= 256:
+            self.fail(message, 'too many pending file selections')
+            return None, False
+        body = message.get_body()
+        if body is None or body.get_type_string() != '(ssa{sv})':
+            self.fail(message, 'invalid file selection arguments')
+            return None, False
+        options = body.unpack()[2]
+        owner = self.relay.portal_owner(activate=True)
+        if owner is None:
+            self.fail(message, 'host Portal owner is unavailable')
+            return None, False
+        request = {'timeout_reply': self.error_reply(message, 'file selection timed out'), 'owner': owner,
+                   'method': message.get_member(), 'options': options,
+                   'cancelled': threading.Event(), 'started': self.relay.clock(),
+                   'responding': False, 'paths': set(), 'handle': None,
+                   'early_response': None}
+        token = options.get('handle_token')
+        if isinstance(token, str) and token and all(c.isascii() and (c.isalnum() or c == '_') for c in token):
+            path = REQUEST_PREFIX + self.up.get_unique_name()[1:].replace('.', '_') + '/' + token
+            if path in self.paths or path in self.retired or path in self.expired_paths:
+                self.fail(message, 'file selection handle is already in use')
+                return None, False
+            self.paths[path] = request
+            request['paths'].add(path)
+        self.relay.emit(event='file-chooser-call', method=request['method'], client=self.up.get_unique_name())
+        return request, True
+
     def outgoing(self, message):
         call = message.get_message_type() == Gio.DBusMessageType.METHOD_CALL
         request = None
         if call and message.get_interface() == BUS and message.get_member() == 'Hello':
-            if self.hello:
-                self.fail(message, 'Hello already completed')
-                return
-            self.hello = True
-            reply = Gio.DBusMessage.new_method_reply(message)
-            reply.set_sender(BUS)
-            reply.set_body(GLib.Variant('(s)', (self.up.get_unique_name(),)))
-            self.down.send_message(reply, Gio.DBusSendMessageFlags.NONE)
+            self._handle_hello(message)
             return
         if not self.hello:
             self.close()
             return
         if call and message.get_interface() == REQUEST and message.get_member() == 'Close':
-            request = self.paths.get(message.get_path())
-            if request:
-                request['cancelled'].set()
-            request = None
+            cancelled = self.paths.get(message.get_path())
+            if cancelled:
+                cancelled['cancelled'].set()
         if (call and message.get_destination() == PORTAL and message.get_interface() == CHOOSER
                 and message.get_member() in ('OpenFile', 'SaveFile', 'SaveFiles')):
-            if len(self.requests) >= 16 or self.relay.busy >= 16 or len(self.expired_paths) >= 256:
-                self.fail(message, 'too many pending file selections')
+            request, ok = self._prepare_chooser_request(message)
+            if not ok:
                 return
-            body = message.get_body()
-            if body is None or body.get_type_string() != '(ssa{sv})':
-                self.fail(message, 'invalid file selection arguments')
-                return
-            options = body.unpack()[2]
-            owner = self.relay.portal_owner(activate=True)
-            if owner is None:
-                self.fail(message, 'host Portal owner is unavailable')
-                return
-            request = {'timeout_reply': self.error_reply(message, 'file selection timed out'), 'owner': owner,
-                       'method': message.get_member(), 'options': options,
-                       'cancelled': threading.Event(), 'started': self.relay.clock(),
-                       'responding': False, 'paths': set(), 'handle': None,
-                       'early_response': None}
-            token = options.get('handle_token')
-            if isinstance(token, str) and token and all(c.isascii() and (c.isalnum() or c == '_') for c in token):
-                path = REQUEST_PREFIX + self.up.get_unique_name()[1:].replace('.', '_') + '/' + token
-                if path in self.paths or path in self.retired or path in self.expired_paths:
-                    self.fail(message, 'file selection handle is already in use')
-                    return
-                self.paths[path] = request
-                request['paths'].add(path)
-            self.relay.emit(event='file-chooser-call', method=request['method'], client=self.up.get_unique_name())
         forwarded = message.copy()
         forwarded.set_sender(None)
         expects_reply = call and not (message.get_flags() & Gio.DBusMessageFlags.NO_REPLY_EXPECTED)
@@ -254,105 +262,123 @@ class Client:
         except GLib.Error as exc:
             self.relay.emit(event='request-close-failed', code=type(exc).__name__)
 
+    def _handle_expired_reply(self, kind, message, request) -> None:
+        path = None
+        if kind == Gio.DBusMessageType.METHOD_RETURN and message.get_sender() == request['owner']:
+            path = self.request_handle(message)
+        if path is not None:
+            if path in self.paths:
+                self.close()
+                return
+            self.expired_paths.add(path)
+            if path not in request['paths']:
+                self.close_host_request(request, path)
+
+    def _handle_method_reply(self, kind, message):
+        reply_serial = message.get_reply_serial()
+        call = self.upstream_calls.get(reply_serial)
+        if call is None:
+            return None
+        guest_serial, request = call
+        if request and not request.get('expired'):
+            self.expire_request(request, self.relay.clock())
+            guest_serial, request = self.upstream_calls[reply_serial]
+        self.upstream_calls.pop(reply_serial)
+        if request and request.get('expired'):
+            self._handle_expired_reply(kind, message, request)
+            return None
+        forwarded = message.copy()
+        forwarded.set_reply_serial(guest_serial)
+        if not request:
+            return forwarded
+        if kind == Gio.DBusMessageType.ERROR:
+            request['cancelled'].set()
+            self.forget(request)
+            return forwarded
+        path = self.request_handle(forwarded)
+        if (path is None or forwarded.get_sender() != request['owner']
+                or path in self.retired or path in self.expired_paths
+                or (path in self.paths and self.paths[path] is not request)):
+            self.close()
+            return None
+        self.paths[path] = request
+        request['paths'].add(path)
+        request['handle'] = path
+        self.send(self.down, forwarded)
+        early = self.take_early_response(request)
+        if early is not None:
+            self.incoming(early)
+        return None
+
+    def _buffer_early_response(self, request, message) -> None:
+        # Hold the first signal until the handle reply is sent.
+        # Expiration before that reply must send only a method error.
+        if request.get('early_response') is not None:
+            return
+        body = message.get_body()
+        size = queued_message_size(message, body.get_size() if body is not None else 0)
+        with self.relay.queue_lock:
+            if self.relay.queued_bytes + size > self.relay.queue_limit:
+                self.schedule_close_locked()
+                return
+            self.relay.queued_bytes += size
+            request['early_response'] = message, size
+
+    def _handle_response_signal(self, message) -> bool:
+        request = self.paths.get(message.get_path())
+        if request is None:
+            path = message.get_path()
+            if path in self.retired or path in self.expired_paths:
+                return True
+            # A timed-out call can receive a Response on a previously
+            # unknown path before the handle reply identifies that path.
+            if any(pending and pending.get('expired') and pending['owner'] == message.get_sender()
+                   for _, pending in self.upstream_calls.values()):
+                return True
+            return False
+        # Identity is verified on both sides of the asynchronous call.
+        if message.get_sender() != request['owner'] or request['responding']:
+            return True
+        if self.expire_request(request, self.relay.clock()):
+            return True
+        if request['handle'] is None:
+            self._buffer_early_response(request, message)
+            return True
+        if self.relay.portal_owner() != request['owner']:
+            request['cancelled'].set()
+        request['responding'] = True
+        body = message.get_body()
+        if body is None or body.get_type_string() != '(ua{sv})':
+            self.close()
+            return True
+        status, values = body.unpack()
+        if status != 0 or request['cancelled'].is_set():
+            self.forget(request)
+            if request['cancelled'].is_set() and status == 0:
+                failed = message.copy()
+                failed.set_body(GLib.Variant('(ua{sv})', (1, {})))
+                self.send(self.down, failed)
+            else:
+                self.send(self.down, message)
+            return True
+        if self.relay.busy >= 16:
+            self.finish(request, message, None, 'request-budget')
+            return True
+        self.relay.busy += 1
+        future = self.relay.executor.submit(self.deliver, request, values.get('uris'))
+        future.add_done_callback(lambda done: GLib.idle_add(self.completed, request, message, done))
+        return True
+
     def incoming(self, message):
         kind = message.get_message_type()
         if kind in (Gio.DBusMessageType.METHOD_RETURN, Gio.DBusMessageType.ERROR):
-            reply_serial = message.get_reply_serial()
-            call = self.upstream_calls.get(reply_serial)
-            if call is None:
+            forwarded = self._handle_method_reply(kind, message)
+            if forwarded is None:
                 return
-            guest_serial, request = call
-            if request and not request.get('expired'):
-                self.expire_request(request, self.relay.clock())
-                guest_serial, request = self.upstream_calls[reply_serial]
-            self.upstream_calls.pop(reply_serial)
-            if request and request.get('expired'):
-                path = None
-                if kind == Gio.DBusMessageType.METHOD_RETURN and message.get_sender() == request['owner']:
-                    path = self.request_handle(message)
-                if path is not None:
-                    if path in self.paths:
-                        self.close()
-                        return
-                    self.expired_paths.add(path)
-                    if path not in request['paths']:
-                        self.close_host_request(request, path)
-                return
-            message = message.copy()
-            message.set_reply_serial(guest_serial)
-            if request:
-                if kind == Gio.DBusMessageType.ERROR:
-                    request['cancelled'].set()
-                    self.forget(request)
-                else:
-                    path = self.request_handle(message)
-                    if (path is None or message.get_sender() != request['owner']
-                            or path in self.retired or path in self.expired_paths
-                            or (path in self.paths and self.paths[path] is not request)):
-                        self.close()
-                        return
-                    self.paths[path] = request
-                    request['paths'].add(path)
-                    request['handle'] = path
-                    self.send(self.down, message)
-                    early = self.take_early_response(request)
-                    if early is not None:
-                        self.incoming(early)
-                    return
-        if (kind == Gio.DBusMessageType.SIGNAL and message.get_interface() == REQUEST
+            message = forwarded
+        elif (kind == Gio.DBusMessageType.SIGNAL and message.get_interface() == REQUEST
                 and message.get_member() == 'Response'):
-            request = self.paths.get(message.get_path())
-            if request is None:
-                path = message.get_path()
-                if path in self.retired or path in self.expired_paths:
-                    return
-                # A timed-out call can receive a Response on a previously
-                # unknown path before the handle reply identifies that path.
-                if any(pending and pending.get('expired') and pending['owner'] == message.get_sender()
-                       for _, pending in self.upstream_calls.values()):
-                    return
-            if request:
-                # Identity is verified on both sides of the asynchronous call.
-                if message.get_sender() != request['owner'] or request['responding']:
-                    return
-                if self.expire_request(request, self.relay.clock()):
-                    return
-                if request['handle'] is None:
-                    # Hold the first signal until the handle reply is sent.
-                    # Expiration before that reply must send only a method error.
-                    if request.get('early_response') is None:
-                        body = message.get_body()
-                        size = queued_message_size(message, body.get_size() if body is not None else 0)
-                        with self.relay.queue_lock:
-                            if self.relay.queued_bytes + size > self.relay.queue_limit:
-                                self.schedule_close_locked()
-                                return
-                            self.relay.queued_bytes += size
-                            request['early_response'] = message, size
-                    return
-                if self.relay.portal_owner() != request['owner']:
-                    request['cancelled'].set()
-                request['responding'] = True
-                body = message.get_body()
-                if body is None or body.get_type_string() != '(ua{sv})':
-                    self.close()
-                    return
-                status, values = body.unpack()
-                if status != 0 or request['cancelled'].is_set():
-                    self.forget(request)
-                    if request['cancelled'].is_set() and status == 0:
-                        failed = message.copy()
-                        failed.set_body(GLib.Variant('(ua{sv})', (1, {})))
-                        self.send(self.down, failed)
-                    else:
-                        self.send(self.down, message)
-                    return
-                if self.relay.busy >= 16:
-                    self.finish(request, message, None, 'request-budget')
-                    return
-                self.relay.busy += 1
-                future = self.relay.executor.submit(self.deliver, request, values.get('uris'))
-                future.add_done_callback(lambda done: GLib.idle_add(self.completed, request, message, done))
+            if self._handle_response_signal(message):
                 return
         self.send(self.down, message)
 
@@ -369,7 +395,7 @@ class Client:
             result = future.result()
             error = None
         except Exception as exc:
-            result, error = None, getattr(exc, 'code', type(exc).__name__)
+            result, error = None, getattr(exc, 'code', None) or type(exc).__name__
         self.finish(request, message, result, error)
         return False
 

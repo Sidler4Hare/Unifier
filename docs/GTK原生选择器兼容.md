@@ -16,6 +16,8 @@ unifier app file-chooser <应用ID> gtk-native-portal
 
 ## 宿主后端和客体客户端
 
+KDE Wayland 下切页或关弹窗时如果合成器停顿，可用 `--xwayland` 核对窗口报告的名称和宿主本地记录。[XWayland 主机名诊断](XWayland主机名卡顿.md)
+
 ```sh
 unifier env desktop-integration debian13
 unifier env desktop-integration debian13 --install qt6

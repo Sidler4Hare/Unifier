@@ -22,14 +22,14 @@ def host(distro="rhel", **changes):
     facts = {
         "os_release": {"ID": distro, "VERSION_ID": "24.04"},
         "system": "Linux", "machine": "x86_64", "libc": "glibc",
-        "ostree": False, "transactional": False,
+        "ostree": False, "transactional": False, "x86_64_v2": True,
     }
     facts.update(changes)
     return facts
 
 
 class FamilyWhitelist(unittest.TestCase):
-    def test_all_explicit_hosts_have_three_separate_guest_relationships(self):
+    def test_all_explicit_hosts_have_four_separate_guest_relationships(self):
         seen = set()
         for family, group in FAMILIES.items():
             for distro in group["ids"]:
@@ -39,7 +39,7 @@ class FamilyWhitelist(unittest.TestCase):
                     profile = classify_host(host(distro))
                     self.assertEqual(profile["family"], family)
                     self.assertEqual(profile["admitted"], group["host_admitted"])
-                    for target in CONFIG["targets"]:
+                    for target in lab.targets()["targets"]:
                         plan = relationship_plan(host(distro), target)
                         self.assertEqual(plan["allowed"], group["host_admitted"]
                                          and family != plan["container_family"])

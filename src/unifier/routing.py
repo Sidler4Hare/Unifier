@@ -3,7 +3,7 @@
 A file format selects candidate targets from the catalog. The native package
 manager of the chosen target still checks metadata, signature, dependency
 and architecture. One format can match more than one target; rpm does not
-decide between Fedora and a later rpm family by itself.
+decide between Fedora and openSUSE Leap by itself.
 """
 import hashlib
 from pathlib import Path

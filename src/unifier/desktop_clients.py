@@ -11,6 +11,11 @@ PACKAGES = {
         "qt6": "qt6-xdgdesktopportal-platformtheme",
         "pipewire": "pipewire-bin",
     },
+    "opensuse-leap161": {
+        "gtk3": "libgtk-3-0",
+        "qt6": "qt6-platformtheme-xdgdesktopportal",
+        "pipewire": "libpipewire-0_3-0",
+    },
     "arch": {"gtk3": "gtk3", "qt6": "qt6-base", "pipewire": "pipewire"},
     "fedora44": {"gtk3": "gtk3", "qt6": "qt6-qtbase-gui", "pipewire": "pipewire-libs"},
 }

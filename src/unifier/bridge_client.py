@@ -247,7 +247,7 @@ def main(argv=None) -> int:
     except (BridgeError, UnifierError) as exc:
         message = exc.message if isinstance(exc, BridgeError) else str(exc)
         print(json.dumps({"status": "error", "error": {
-            "code": getattr(exc, "code", "usage"),
+            "code": getattr(exc, "code", None) or "usage",
             "message": message[:ERROR_MESSAGE_CHARS]}},
             ensure_ascii=False, sort_keys=True), file=sys.stderr)
         return EXIT_FAULT

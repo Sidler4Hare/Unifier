@@ -98,7 +98,7 @@ def load_catalog(root: Path | None = None) -> tuple[dict, dict]:
 
 def load_target_config(root: Path | None = None) -> dict:
     """Load the implemented targets without requiring a resolved image lock."""
-    from unifier.catalog import PREPARED
+    from unifier.catalog import PREPARED, TARGET_OS_IDS
     from unifier.compatibility import compatibility_mode
 
     root = Path(root or code_root())
@@ -119,7 +119,7 @@ def load_target_config(root: Path | None = None) -> dict:
         target = targets.get(name)
         if not isinstance(target, dict):
             raise UnifierError(f"target catalog has no entry for {name}")
-        for key, value in expected.items():
+        for key, value in {**expected, "expected_id": TARGET_OS_IDS[name]}.items():
             if target.get(key) != value:
                 raise UnifierError(
                     f"{name} catalog field {key} must be {value} for the prepared experiment")

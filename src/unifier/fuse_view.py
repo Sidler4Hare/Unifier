@@ -238,157 +238,143 @@ class FuseServer:
             offset += 16
         self.backend.batch_forget(pairs)
 
-    def _handle(self, opcode: int, nodeid: int, unique: int, body: bytes):
-        if opcode == FUSE_FORGET:
-            self._do_forget(nodeid, body)
+    def _handle_init(self, unique: int, body: bytes) -> None:
+        major, minor = struct.unpack_from("<II", body, 0)
+        if major != 7:
+            self._send(unique, error=errno.EPROTO)
             return
-        if opcode == FUSE_BATCH_FORGET:
-            self._do_batch_forget(body)
-            return
-        if opcode in _NO_REPLY:
-            return
-        if opcode in _EROFS_OPS:
+        max_readahead = struct.unpack_from("<I", body, 8)[0] if len(body) >= 12 else 0
+        offered = struct.unpack_from("<I", body, 12)[0] if len(body) >= 16 else 0
+        flags2 = struct.unpack_from("<I", body, 16)[0] if len(body) >= 20 else 0
+        self.kernel_negotiated_flags = offered | (flags2 << 32)
+        self.negotiated_flags = offered & FUSE_AUTO_INVAL_DATA
+        reply_minor = min(minor, 31)
+        reply = _INIT_OUT.pack(
+            7, reply_minor, min(max_readahead, 128 * 1024),
+            self.negotiated_flags, 16, 12, 128 * 1024, 1, 0, 0, 0, 0, 0,
+            *([0] * 11))
+        self._send(unique, reply)
+        self.init_major = 7
+        self.init_minor = reply_minor
+        self.initialized.set()
+        self._write_ready(7, reply_minor)
+
+    def _handle_lookup(self, nodeid: int, unique: int, body: bytes) -> None:
+        name = body.split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
+        node = self.backend.lookup_node(nodeid, name)
+        try:
+            payload = self._entry_pack(node)
+        except BaseException:
+            # An entry that never reached the kernel owns no lookup ref.
+            self.backend.forget_node(node.nodeid, 1)
+            raise
+        self._send(unique, payload)
+
+    def _handle_getattr(self, nodeid: int, unique: int, body: bytes) -> None:
+        fh = 0
+        if len(body) >= 16:
+            getattr_flags, _dummy, candidate_fh = struct.unpack_from("<IIQ", body, 0)
+            if getattr_flags & FUSE_GETATTR_FH:
+                fh = candidate_fh
+        node = self.backend.get_node(nodeid)
+        self._send(unique, self._attr_payload(node, fh))
+
+    def _handle_readlink(self, nodeid: int, unique: int) -> None:
+        node = self.backend.get_node(nodeid)
+        raw = self.backend.readlink_node(nodeid)
+        if not raw.startswith("/") and self.backend.node_attr(node)["nlink"] > 1:
+            # READLINK only carries an inode, not the alias used by the
+            # caller. Absolute projection of a relative hardlinked target
+            # would silently select the first alias's parent directory.
+            raise ViewError(
+                errno.EOPNOTSUPP,
+                "relative hardlinked symlinks need alias-aware projection")
+        # node.path is the last directory entry a confirmed lookup
+        # recorded. The raw target remains the pinned symlink text.
+        projected = self.backend.projected_link(node.path, raw)
+        self._send(unique, projected.encode("utf-8", "surrogateescape"))
+
+    def _handle_open(self, opcode: int, nodeid: int, unique: int, body: bytes) -> None:
+        flags = struct.unpack_from("<I", body, 0)[0] if len(body) >= 4 else 0
+        if ((flags & os.O_ACCMODE) != os.O_RDONLY
+                or flags & (os.O_TRUNC | os.O_CREAT | os.O_EXCL)):
             self._send(unique, error=errno.EROFS)
             return
-        if opcode == FUSE_INIT:
-            major, minor = struct.unpack_from("<II", body, 0)
-            if major != 7:
-                self._send(unique, error=errno.EPROTO)
-                return
-            max_readahead = (
-                struct.unpack_from("<I", body, 8)[0] if len(body) >= 12 else 0)
-            offered = (
-                struct.unpack_from("<I", body, 12)[0] if len(body) >= 16 else 0)
-            flags2 = (
-                struct.unpack_from("<I", body, 16)[0] if len(body) >= 20 else 0)
-            self.kernel_negotiated_flags = offered | (flags2 << 32)
-            self.negotiated_flags = offered & FUSE_AUTO_INVAL_DATA
-            reply_minor = min(minor, 31)
-            reply = _INIT_OUT.pack(
-                7, reply_minor, min(max_readahead, 128 * 1024),
-                self.negotiated_flags, 16, 12, 128 * 1024, 1, 0, 0, 0, 0, 0,
-                *([0] * 11))
-            self._send(unique, reply)
-            self.init_major = 7
-            self.init_minor = reply_minor
-            self.initialized.set()
-            self._write_ready(7, reply_minor)
-            return
-        if opcode == FUSE_DESTROY:
+        fh = self.backend.open_node(nodeid, flags) if opcode == FUSE_OPEN else self.backend.open_dir(nodeid)
+        self._send(unique, _OPEN_OUT.pack(fh, 0, 0))
+
+    def _handle_readdir(self, unique: int, body: bytes) -> None:
+        fh, cookie, size = struct.unpack_from("<QQI", body, 0)
+        start, entries = self.backend.readdir_handle(fh, cookie)
+        blob = bytearray()
+        for index, entry in enumerate(entries):
+            name = entry["name"].encode("utf-8", "surrogateescape")
+            kind = {"dir": 4, "file": 8, "link": 10}.get(entry["kind"], 0)
+            record = _DIRENT.pack(entry["ino"], start + index + 1, len(name), kind) + name
+            record += b"\x00" * ((8 - len(record) % 8) % 8)
+            if len(blob) + len(record) > size:
+                break
+            blob.extend(record)
+        self._send(unique, bytes(blob))
+
+    def _handle_access(self, nodeid: int, unique: int, body: bytes) -> None:
+        mask = struct.unpack_from("<I", body, 0)[0] if len(body) >= 4 else 0
+        node = self.backend.get_node(nodeid)
+        mode = self.backend.node_attr(node)["mode"]
+        if mask & os.W_OK:
+            self._send(unique, error=errno.EROFS)
+        elif (mask & os.R_OK) and not (mode & 0o444):
+            self._send(unique, error=errno.EACCES)
+        elif (mask & os.X_OK) and not (mode & 0o111):
+            self._send(unique, error=errno.EACCES)
+        else:
             self._send(unique)
-            self.stop.set()
-            return
-        if opcode == FUSE_LOOKUP:
-            name = body.split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
-            node = self.backend.lookup_node(nodeid, name)
-            try:
-                payload = self._entry_pack(node)
-            except BaseException:
-                # An entry that never reached the kernel owns no lookup ref.
-                self.backend.forget_node(node.nodeid, 1)
-                raise
-            self._send(unique, payload)
-            return
-        if opcode == FUSE_GETATTR:
-            fh = 0
-            if len(body) >= 16:
-                getattr_flags, _dummy, candidate_fh = struct.unpack_from(
-                    "<IIQ", body, 0)
-                if getattr_flags & FUSE_GETATTR_FH:
-                    fh = candidate_fh
-            node = self.backend.get_node(nodeid)
-            self._send(unique, self._attr_payload(node, fh))
-            return
-        if opcode == FUSE_READLINK:
-            node = self.backend.get_node(nodeid)
-            raw = self.backend.readlink_node(nodeid)
-            if not raw.startswith("/") and self.backend.node_attr(node)["nlink"] > 1:
-                # READLINK only carries an inode, not the alias used by the
-                # caller. Absolute projection of a relative hardlinked target
-                # would silently select the first alias's parent directory.
-                raise ViewError(
-                    errno.EOPNOTSUPP,
-                    "relative hardlinked symlinks need alias-aware projection")
-            # node.path is the last directory entry a confirmed lookup
-            # recorded. The raw target remains the pinned symlink text.
-            projected = self.backend.projected_link(node.path, raw)
-            self._send(unique, projected.encode("utf-8", "surrogateescape"))
-            return
-        if opcode in {FUSE_OPEN, FUSE_OPENDIR}:
-            flags = struct.unpack_from("<I", body, 0)[0] if len(body) >= 4 else 0
-            if ((flags & os.O_ACCMODE) != os.O_RDONLY
-                    or flags & (os.O_TRUNC | os.O_CREAT | os.O_EXCL)):
-                self._send(unique, error=errno.EROFS)
-                return
-            if opcode == FUSE_OPEN:
-                fh = self.backend.open_node(nodeid, flags)
-            else:
-                fh = self.backend.open_dir(nodeid)
-            self._send(unique, _OPEN_OUT.pack(fh, 0, 0))
-            return
+
+    def _handle_statfs(self, unique: int) -> None:
+        info = self.backend.statfs()
+        payload = _STATFS.pack(
+            info["blocks"], info["bfree"], info["bavail"], info["files"],
+            info["ffree"], info["bsize"], info["namelen"], info["frsize"], 0,
+            *([0] * 6))
+        self._send(unique, payload)
+
+    def _handle(self, opcode: int, nodeid: int, unique: int, body: bytes):
+        if opcode == FUSE_FORGET:
+            return self._do_forget(nodeid, body)
+        if opcode == FUSE_BATCH_FORGET:
+            return self._do_batch_forget(body)
+        if opcode in _NO_REPLY:
+            return None
+        if opcode in _EROFS_OPS:
+            return self._send(unique, error=errno.EROFS)
         if opcode == FUSE_READ:
             fh, offset, size = struct.unpack_from("<QQI", body, 0)
-            data = self.backend.read_handle(
-                fh, offset, min(size, 1024 * 1024))
-            self._send(unique, data)
-            return
-        if opcode == FUSE_READDIR:
-            fh, cookie, size = struct.unpack_from("<QQI", body, 0)
-            start, entries = self.backend.readdir_handle(fh, cookie)
-            blob = bytearray()
-            for index, entry in enumerate(entries):
-                name = entry["name"].encode("utf-8", "surrogateescape")
-                kind = {"dir": 4, "file": 8, "link": 10}.get(
-                    entry["kind"], 0)
-                record = _DIRENT.pack(
-                    entry["ino"], start + index + 1, len(name), kind) + name
-                record += b"\x00" * ((8 - len(record) % 8) % 8)
-                if len(blob) + len(record) > size:
-                    break
-                blob.extend(record)
-            self._send(unique, bytes(blob))
-            return
+            return self._send(unique, self.backend.read_handle(fh, offset, min(size, 1024 * 1024)))
         if opcode in {FUSE_RELEASE, FUSE_RELEASEDIR}:
-            fh = struct.unpack_from("<Q", body, 0)[0]
-            self.backend.release_handle(fh)
-            self._send(unique)
-            return
+            self.backend.release_handle(struct.unpack_from("<Q", body, 0)[0])
+            return self._send(unique)
         if opcode in {FUSE_FLUSH, FUSE_FSYNC, FUSE_FSYNCDIR}:
-            self._send(unique)
-            return
-        if opcode == FUSE_ACCESS:
-            mask = struct.unpack_from("<I", body, 0)[0] if len(body) >= 4 else 0
-            node = self.backend.get_node(nodeid)
-            mode = self.backend.node_attr(node)["mode"]
-            if mask & os.W_OK:
-                self._send(unique, error=errno.EROFS)
-            elif (mask & os.R_OK) and not (mode & 0o444):
-                self._send(unique, error=errno.EACCES)
-            elif (mask & os.X_OK) and not (mode & 0o111):
-                self._send(unique, error=errno.EACCES)
-            else:
-                self._send(unique)
-            return
-        if opcode == FUSE_STATFS:
-            info = self.backend.statfs()
-            payload = _STATFS.pack(
-                info["blocks"], info["bfree"], info["bavail"], info["files"],
-                info["ffree"], info["bsize"], info["namelen"], info["frsize"], 0,
-                *([0] * 6))
-            self._send(unique, payload)
-            return
+            return self._send(unique)
         if opcode == FUSE_GETXATTR:
             size = struct.unpack_from("<I", body, 0)[0] if len(body) >= 4 else 0
-            if size == 0:
-                self._send(unique, struct.pack("<II", 0, 0))
-            else:
-                self._send(unique, error=errno.ENODATA)
-            return
+            return self._send(unique, struct.pack("<II", 0, 0)) if size == 0 else self._send(unique, error=errno.ENODATA)
         if opcode == FUSE_LISTXATTR:
-            self._send(unique, struct.pack("<II", 0, 0))
-            return
-        if opcode == FUSE_READDIRPLUS:
-            self._send(unique, error=errno.ENOSYS)
+            return self._send(unique, struct.pack("<II", 0, 0))
+        handlers = {
+            FUSE_INIT: lambda: self._handle_init(unique, body),
+            FUSE_DESTROY: lambda: (self._send(unique), self.stop.set()),
+            FUSE_LOOKUP: lambda: self._handle_lookup(nodeid, unique, body),
+            FUSE_GETATTR: lambda: self._handle_getattr(nodeid, unique, body),
+            FUSE_READLINK: lambda: self._handle_readlink(nodeid, unique),
+            FUSE_OPEN: lambda: self._handle_open(opcode, nodeid, unique, body),
+            FUSE_OPENDIR: lambda: self._handle_open(opcode, nodeid, unique, body),
+            FUSE_READDIR: lambda: self._handle_readdir(unique, body),
+            FUSE_ACCESS: lambda: self._handle_access(nodeid, unique, body),
+            FUSE_STATFS: lambda: self._handle_statfs(unique),
+        }
+        handler = handlers.get(opcode)
+        if handler is not None:
+            handler()
             return
         self._send(unique, error=errno.ENOSYS)
 

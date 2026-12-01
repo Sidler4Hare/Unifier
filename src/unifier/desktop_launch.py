@@ -115,10 +115,10 @@ def validate_launcher(collection, show_project, service, integration_uuid: str,
                 "desktop entry execution configuration changed; "
                 "re-export the current application")
         launch = service.show_app(app_id)
-        service._require_app_execution(
+        service.require_app_execution(
             launch, app_instance_uuid=record.get("app_instance_uuid"),
             execution_fingerprint=record.get("execution_fingerprint"))
-        service._validate_launch_binding(launch)
+        service.validate_launch_binding(launch)
         if launch.get("environment_binding") != record["environment_binding"]:
             raise UnifierError(
                 "application environment instance differs from the desktop journal")

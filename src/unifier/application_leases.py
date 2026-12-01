@@ -14,8 +14,8 @@ def observe_lease(group, token, entry):
         return {'state': 'unknown', 'reason': 'legacy lease has no environment binding'}
     try:
         record = group.service.store.load(group.env_id)
-        group.service._require_record_binding(record, binding)
-        info = group.service._require_owned(record)
+        group.service.require_record_binding(record, binding)
+        info = group.service.require_owned(record)
         if info.container_id != binding['container_id']:
             raise UnifierError('application lease container changed')
         if not info.running and info.status in {'exited', 'stopped', 'created', 'configured'}:
@@ -38,8 +38,8 @@ def observe_lease(group, token, entry):
         if value.get('state') == 'exited' and value.get('all_children_reaped') is not True:
             return {'state': 'unknown', 'reason': 'application terminal proof incomplete'}
         # Do not release across a record/runtime replacement during the query.
-        group.service._require_record_binding(group.service.store.load(group.env_id), binding)
-        after = group.service._require_owned(record)
+        group.service.require_record_binding(group.service.store.load(group.env_id), binding)
+        after = group.service.require_owned(record)
         if after.container_id != binding['container_id'] or after.started_at != info.started_at:
             return {'state': 'unknown', 'reason': 'container changed during application observation'}
         return value
@@ -172,7 +172,7 @@ def cancel_application(group, token, *, seconds=15.0):
                 if current is None:
                     return {'token': token, 'state': 'exited', 'proof': value,
                             'lease': 'released'}
-                group.service._require_record_binding(
+                group.service.require_record_binding(
                     group.service.store.load(group.env_id), current['environment_binding'])
                 current['execution'].update(state='exited', proof=value)
                 group.save(state)
