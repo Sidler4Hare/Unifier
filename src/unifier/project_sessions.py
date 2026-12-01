@@ -31,7 +31,6 @@ import uuid
 from unifier import __version__, schema
 from unifier.desktop_launch import integration_collection, validate_launcher
 from unifier.errors import UnifierError
-from unifier.record_ids import validate_uuid
 from unifier.file_routes import project_session_scope
 from unifier.identity import binding_for, validate_binding
 from unifier.json_records import JsonRecordCollection, fsync_directory
@@ -58,10 +57,6 @@ DENIED_PREFIXES = (
 )
 SIGNAL_GRACE_SECONDS = 5
 SESSION_USER_RE = re.compile(r"(0|[1-9][0-9]*):(0|[1-9][0-9]*)\Z")
-
-
-def _canonical_uuid(value, label: str) -> str:
-    return validate_uuid(value, f"session {label}", form="canonical lowercase UUID form")
 
 
 def _scope_fingerprint(scope: dict) -> str:
@@ -132,7 +127,7 @@ def _validate_session_identity(record: dict) -> None:
         type_message=f"project session schema_version {version!r} is not supported",
         range_message=f"project session schema_version {version!r} is not supported")
     for key in ("session_uuid", "project_uuid", "root_uuid"):
-        _canonical_uuid(record.get(key), key)
+        schema.require_uuid(record, key, f"session {key}", form="canonical lowercase UUID form")
     for key in ("root_dev", "root_ino", "cwd_dev", "cwd_ino"):
         schema.require_int(record, key, f"project session {key}")
     for key in ("environment_id", "cwd", "scope_sha256", "created_at", "updated_at"):
@@ -159,15 +154,14 @@ def _validate_session_command(record: dict) -> None:
     if state not in SESSION_STATES:
         raise UnifierError(f"unknown project session state: {state!r}")
     schema.require_dict(record.get("access_scope"), "project session access_scope must be an object")
-    if not isinstance(record.get("tty"), bool):
-        raise UnifierError("project session tty must be a boolean")
+    schema.require_bool(record, "tty", "project session tty")
     if not isinstance(record.get("mode"), str) or record["mode"] not in {"run", "shell"}:
         raise UnifierError("project session mode must be run or shell")
     session_user = record.get("session_user")
     if not isinstance(session_user, str) or not SESSION_USER_RE.fullmatch(session_user):
         raise UnifierError("project session session_user must be a numeric uid:gid identity")
-    if record.get("integration_uuid") is not None:
-        _canonical_uuid(record["integration_uuid"], "integration_uuid")
+    schema.opt_uuid(record, "integration_uuid", "session integration_uuid",
+                    form="canonical lowercase UUID form")
 
 
 def _validate_session_runtime_fields(record: dict) -> None:
@@ -209,7 +203,7 @@ class SessionStore:
         return self.collection.list()
 
     def read(self, session_uuid: str) -> dict:
-        _canonical_uuid(session_uuid, "session_uuid")
+        schema.check_uuid(session_uuid, "session session_uuid", form="canonical lowercase UUID form")
         for record in self.list():
             if record["session_uuid"] == session_uuid:
                 return dict(record)
@@ -378,7 +372,8 @@ class ProjectSessions:
         scope = self._environment(project, root, environment, cwd)
         session_user = self._session_user(environment)
         if integration_uuid is not None:
-            _canonical_uuid(integration_uuid, "integration_uuid")
+            schema.check_uuid(integration_uuid, "session integration_uuid",
+                              form="canonical lowercase UUID form")
         argv = list(argv or [])
         if argv and any(not isinstance(item, str) or not item or "\x00" in item
                         for item in argv):

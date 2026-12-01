@@ -310,23 +310,12 @@ def _container_label(ctx: Context, service, env_id: str) -> tuple[str, str | Non
     return ctx.t("status.foreign"), view
 
 
-def _target_runtime_facts(ctx: Context, target: str, state: dict) -> dict:
-    """Derive one target's usable identity from the environment record.
-
-    The installation selection file keeps the user's choice and the last
-    outcome, but the environment record and its live container identity are
-    authoritative.  A deleted record or a changed container ID must never be
-    presented as ``ready`` or as having the private files mounted.  This
-    function only inspects; it never creates, starts or adopts a container.
-    """
-    item = state["targets"].get(target) or {}
-    configured = _configured(item)
-    env_id = _env_id(state, target)
-    service, service_error = _safe_service(ctx, target, state)
+def _load_target_record(ctx: Context, target: str, env_id: str, item: dict,
+                        service, service_error: str | None,
+                        configured: bool) -> tuple[dict | None, bool, bool, str | None]:
     missing = False
     record = None
     record_valid = False
-
     # For an adopted target the source store itself is authoritative.  Check
     # it before trusting service construction so a deleted legacy record is
     # reported as missing, not as a generic failure.
@@ -367,28 +356,56 @@ def _target_runtime_facts(ctx: Context, target: str, state: dict) -> dict:
 
     if missing:
         service_error = "environment record is missing"
+    return record, record_valid, missing, service_error
 
-    container = None
-    view = None
+
+def _resolve_target_view(ctx: Context, service, env_id: str,
+                         record_valid: bool, missing: bool,
+                         service_error: str | None) -> tuple[bool, str | None, dict | None]:
     if record_valid and service is not None:
         container, view = _container_label(ctx, service, env_id)
         if view is None:
             record_valid = False
-    elif missing:
-        container = ctx.t("status.none")
-        view = {"runtime_state": "missing"}
-    elif service_error:
-        container = f"{ctx.t('status.failed')}: {service_error}"
+        return record_valid, container, view
+    if missing:
+        return record_valid, ctx.t("status.none"), {"runtime_state": "missing"}
+    if service_error:
+        return record_valid, f"{ctx.t('status.failed')}: {service_error}", None
+    return record_valid, None, None
 
-    runtime_state = (view or {}).get("runtime_state")
+
+def _derive_target_state(configured: bool, item: dict, runtime_state: str | None,
+                         service_error: str | None, record_valid: bool,
+                         missing: bool) -> str | None:
     if not configured:
-        derived_state = item.get("state")
-    elif missing or runtime_state == "missing":
-        derived_state = "failed" if item.get("state") == "failed" else "missing"
-    elif service_error or not record_valid or runtime_state not in {"running", "stopped"}:
-        derived_state = "failed"
-    else:
-        derived_state = item.get("state")
+        return item.get("state")
+    if missing or runtime_state == "missing":
+        return "failed" if item.get("state") == "failed" else "missing"
+    if service_error or not record_valid or runtime_state not in {"running", "stopped"}:
+        return "failed"
+    return item.get("state")
+
+
+def _target_runtime_facts(ctx: Context, target: str, state: dict) -> dict:
+    """Derive one target's usable identity from the environment record.
+
+    The installation selection file keeps the user's choice and the last
+    outcome, but the environment record and its live container identity are
+    authoritative.  A deleted record or a changed container ID must never be
+    presented as ``ready`` or as having the private files mounted.  This
+    function only inspects; it never creates, starts or adopts a container.
+    """
+    item = state["targets"].get(target) or {}
+    configured = _configured(item)
+    env_id = _env_id(state, target)
+    service, service_error = _safe_service(ctx, target, state)
+    record, record_valid, missing, service_error = _load_target_record(
+        ctx, target, env_id, item, service, service_error, configured)
+    record_valid, container, view = _resolve_target_view(
+        ctx, service, env_id, record_valid, missing, service_error)
+    runtime_state = (view or {}).get("runtime_state")
+    derived_state = _derive_target_state(
+        configured, item, runtime_state, service_error, record_valid, missing)
 
     files = _files_dir(ctx, target)
     shares = _shared_directories(record or {}, (view or {}).get("runtime_bind_mounts"))
@@ -579,110 +596,85 @@ def _retain_incomplete_desktop(ctx: Context, state: dict, target: str, record: d
     return False
 
 
-def _prepare_target(ctx: Context, state: dict, target: str, *,
-                    network: str, desktop: bool, no_portals: bool = False) -> bool:
-    """Prepare one selected target under the caller's installation lock."""
-    require_relationship(_target_relationship(ctx, target))
+def _prepare_adopted_target(ctx: Context, state: dict, target: str) -> bool:
+    try:
+        ctx.service_for(target, state)
+    except UnifierError as exc:
+        ctx.state.mark(state, target, state="failed", container_retained=True,
+                       failure={"phase": "adopt", "detail": str(exc)[-2000:]})
+        ctx.error(str(exc))
+        return False
+    ctx.state.mark(state, target, state="adopted", container_retained=True, failure=None)
+    ctx.print(ctx.t("init.env_reuse", target=target, environment=_env_id(state, target)))
+    return True
+
+
+def _reuse_existing_target(ctx: Context, state: dict, target: str,
+                           service, reference: str, files: Path, desktop: bool) -> bool:
     from unifier.identity import identity
-    item = state["targets"].setdefault(target, {})
-    item["selected"] = True
-    # Source identity survives transient failures; state is only an outcome.
-    if item.get("source") == "adopted":
-        try:
-            ctx.service_for(target, state)
-        except UnifierError as exc:
-            ctx.state.mark(state, target, state="failed", container_retained=True,
-                           failure={"phase": "adopt", "detail": str(exc)[-2000:]})
-            ctx.error(str(exc))
-            return False
-        ctx.state.mark(state, target, state="adopted", container_retained=True,
-                       failure=None)
-        ctx.print(ctx.t("init.env_reuse", target=target,
-                        environment=_env_id(state, target)))
-        return True
-    item["source"] = "new"
-    item["environment_id"] = _env_id(state, target)
-    item["failure"] = None
-    files = _ensure_files_dir(ctx, target)
-    item["files_dir"] = str(files)
-    service = ctx.service_for(target, state)
+    item = state["targets"][target]
     env_id = _env_id(state, target)
+    record = service.store.load(env_id)
+    try:
+        _validate_new_record(ctx, service, target, env_id, item)
+    except UnifierError as exc:
+        ctx.state.mark(state, target, state="failed", container_retained=True,
+                       failure={"phase": "record", "detail": str(exc)[-2000:]})
+        ctx.error(str(exc))
+        return False
+    try:
+        view = service.inspect(env_id)
+    except Exception as exc:
+        ctx.state.mark(state, target, state="failed", container_retained=True,
+                       failure={"phase": "reuse", "detail": str(exc)[-2000:]})
+        ctx.error(ctx.t("init.failed", target=target, phase="reuse", detail=str(exc)[-2000:]))
+        return False
+    if view.get("runtime_state") in {"missing", "foreign"}:
+        ctx.state.mark(state, target, state="failed", container_retained=False,
+                       failure={"phase": "reuse", "detail": f"runtime state {view.get('runtime_state')}"})
+        ctx.error(ctx.t("init.conflict", target=target))
+        return False
+    locked = (record.get("base_image") or {}).get("locked_reference")
+    if locked != reference:
+        detail = f"record image {locked!r} does not match locked reference {reference!r}"
+        ctx.state.mark(state, target, state="failed", container_retained=True,
+                       failure={"phase": "image-lock", "detail": detail})
+        ctx.error(ctx.t("init.failed", target=target, phase="image-lock", detail=detail))
+        return False
+    if record.get("target") != target:
+        ctx.state.mark(state, target, state="failed", container_retained=True,
+                       failure={"phase": "reuse", "detail": f"record target {record.get('target')}"})
+        ctx.error(ctx.t("init.conflict", target=target))
+        return False
+    others = [other.get("id") for other in _records_for_target(service, target) if other.get("id") != env_id]
+    if others:
+        ctx.state.mark(state, target, state="failed", container_retained=True,
+                       failure={"phase": "conflict",
+                                "detail": "multiple environments for target: " + ", ".join(str(x) for x in others)})
+        ctx.error(ctx.t("init.conflict", target=target))
+        return False
+    if desktop and not record.get("desktop"):
+        detail = "existing environment is headless; recreate explicitly to add a desktop"
+        ctx.state.mark(state, target, state="failed", container_retained=True,
+                       failure={"phase": "desktop", "detail": detail})
+        ctx.error(ctx.t("init.failed", target=target, phase="desktop", detail=detail))
+        return False
+    if failure := desktop_provisioning_failure(record):
+        return _retain_incomplete_desktop(ctx, state, target, record, failure)
+    ident = identity(record, required=True)
+    ctx.state.mark(
+        state, target, state="ready", container_retained=True,
+        files_mounted=_files_mounted(record, str(files)),
+        image_digest=(record.get("base_image") or {}).get("manifest_digest"),
+        image_reference=locked,
+        identity={"environment_uuid": ident[0], "generation": ident[1],
+                  "container_id": record["runtime"]["container_id"]},
+        real_runtime_state=view.get("runtime_state"), failure=None)
+    ctx.print(ctx.t("init.env_reuse", target=target, environment=env_id))
+    return True
 
-    _config, lock = ctx.catalog()
-    reference = locked_reference(lock, target)
-    digest = lock["targets"][target]["manifest_digest"]
-    if service.store.exists(env_id):
-        record = service.store.load(env_id)
-        try:
-            _validate_new_record(ctx, service, target, env_id, item)
-        except UnifierError as exc:
-            ctx.state.mark(state, target, state="failed", container_retained=True,
-                           failure={"phase": "record",
-                                    "detail": str(exc)[-2000:]})
-            ctx.error(str(exc))
-            return False
-        try:
-            view = service.inspect(env_id)
-        except Exception as exc:
-            ctx.state.mark(state, target, state="failed", container_retained=True,
-                           failure={"phase": "reuse", "detail": str(exc)[-2000:]})
-            ctx.error(ctx.t("init.failed", target=target, phase="reuse",
-                            detail=str(exc)[-2000:]))
-            return False
-        if view.get("runtime_state") in {"missing", "foreign"}:
-            ctx.state.mark(state, target, state="failed", container_retained=False,
-                           failure={"phase": "reuse",
-                                    "detail": f"runtime state {view.get('runtime_state')}"})
-            ctx.error(ctx.t("init.conflict", target=target))
-            return False
-        locked = (record.get("base_image") or {}).get("locked_reference")
-        if locked != reference:
-            ctx.state.mark(state, target, state="failed", container_retained=True,
-                           failure={"phase": "image-lock",
-                                    "detail": f"record image {locked!r} does not match "
-                                              f"locked reference {reference!r}"})
-            ctx.error(ctx.t("init.failed", target=target, phase="image-lock",
-                            detail=f"record image {locked!r} does not match locked "
-                                   f"reference {reference!r}"))
-            return False
-        if record.get("target") != target:
-            ctx.state.mark(state, target, state="failed", container_retained=True,
-                           failure={"phase": "reuse",
-                                    "detail": f"record target {record.get('target')}"})
-            ctx.error(ctx.t("init.conflict", target=target))
-            return False
-        others = [item.get("id") for item in _records_for_target(service, target)
-                  if item.get("id") != env_id]
-        if others:
-            ctx.state.mark(state, target, state="failed", container_retained=True,
-                           failure={"phase": "conflict",
-                                    "detail": "multiple environments for target: "
-                                              + ", ".join(str(item) for item in others)})
-            ctx.error(ctx.t("init.conflict", target=target))
-            return False
-        if desktop and not record.get("desktop"):
-            ctx.state.mark(state, target, state="failed", container_retained=True,
-                           failure={"phase": "desktop",
-                                    "detail": "existing environment is headless; "
-                                              "recreate explicitly to add a desktop"})
-            ctx.error(ctx.t("init.failed", target=target, phase="desktop",
-                            detail="existing environment is headless; recreate "
-                                   "explicitly to add a desktop"))
-            return False
-        if failure := desktop_provisioning_failure(record):
-            return _retain_incomplete_desktop(ctx, state, target, record, failure)
-        mounted = _files_mounted(record, str(files))
-        ident = identity(record, required=True)
-        ctx.state.mark(
-            state, target, state="ready", container_retained=True,
-            files_mounted=mounted, image_digest=(record.get("base_image") or {}).get("manifest_digest"),
-            image_reference=(record.get("base_image") or {}).get("locked_reference"),
-            identity={"environment_uuid": ident[0], "generation": ident[1],
-                      "container_id": record["runtime"]["container_id"]},
-            real_runtime_state=view.get("runtime_state"), failure=None)
-        ctx.print(ctx.t("init.env_reuse", target=target, environment=env_id))
-        return True
 
+def _ensure_target_image(ctx: Context, state: dict, target: str, reference: str, digest: str) -> bool:
     runtime = ctx.get_runtime()
     try:
         info = runtime.image_info(reference)
@@ -691,8 +683,7 @@ def _prepare_target(ctx: Context, state: dict, target: str, *,
         if not _image_missing(exc):
             ctx.state.mark(state, target, state="failed", failure={
                 "phase": "image-inspect", "detail": str(exc)[-2000:]})
-            ctx.error(ctx.t("init.failed", target=target, phase="image-inspect",
-                            detail=str(exc)[-2000:]))
+            ctx.error(ctx.t("init.failed", target=target, phase="image-inspect", detail=str(exc)[-2000:]))
             return False
         ctx.print(ctx.t("init.pull", target=target, reference=reference))
         try:
@@ -700,13 +691,18 @@ def _prepare_target(ctx: Context, state: dict, target: str, *,
         except Exception as exc:
             ctx.state.mark(state, target, state="failed", failure={
                 "phase": "image-pull", "detail": str(exc)[-2000:]})
-            ctx.error(ctx.t("init.failed", target=target, phase="image-pull",
-                            detail=str(exc)[-2000:]))
+            ctx.error(ctx.t("init.failed", target=target, phase="image-pull", detail=str(exc)[-2000:]))
             return False
     ctx.state.mark(state, target, image_digest=digest, image_reference=reference,
                    image_id=(info or {}).get("id"))
     ctx.print(ctx.t("init.image_ready", target=target, digest=digest))
+    return True
 
+
+def _create_new_target(ctx: Context, state: dict, target: str, service,
+                       files: Path, *, network: str, desktop: bool, no_portals: bool) -> bool:
+    from unifier.identity import identity
+    env_id = _env_id(state, target)
     ctx.state.mark(state, target, state="pending", pending_phase="container-create")
     ctx.print(ctx.t("init.env_create", target=target, environment=env_id,
                     network=network, desktop=str(bool(desktop)).lower()))
@@ -725,20 +721,16 @@ def _prepare_target(ctx: Context, state: dict, target: str, *,
         live = service.inspect(env_id)
         if live.get("runtime_state") != "stopped":
             raise UnifierError(
-                f"environment {env_id} was not stopped after creation: "
-                f"{live.get('runtime_state')}")
+                f"environment {env_id} was not stopped after creation: {live.get('runtime_state')}")
     except Exception as exc:
         ctx.state.mark(state, target, state="failed", container_retained=False,
-                       failure={"phase": "container-create",
-                                "detail": str(exc)[-2000:]})
-        ctx.error(ctx.t("init.failed", target=target, phase="container-create",
-                        detail=str(exc)[-2000:]))
+                       failure={"phase": "container-create", "detail": str(exc)[-2000:]})
+        ctx.error(ctx.t("init.failed", target=target, phase="container-create", detail=str(exc)[-2000:]))
         return False
     if not service.store.exists(env_id):
         ctx.state.mark(state, target, state="failed", container_retained=False,
                        failure={"phase": "record", "detail": "environment record missing"})
-        ctx.error(ctx.t("init.record_failed", target=target,
-                        detail="environment record missing"))
+        ctx.error(ctx.t("init.record_failed", target=target, detail="environment record missing"))
         return False
     ident = identity(record, required=True)
     ctx.state.mark(
@@ -749,6 +741,34 @@ def _prepare_target(ctx: Context, state: dict, target: str, *,
         real_runtime_state="stopped", failure=None)
     ctx.print(ctx.t("init.ready", target=target))
     return True
+
+
+def _prepare_target(ctx: Context, state: dict, target: str, *,
+                    network: str, desktop: bool, no_portals: bool = False) -> bool:
+    """Prepare one selected target under the caller's installation lock."""
+    require_relationship(_target_relationship(ctx, target))
+    item = state["targets"].setdefault(target, {})
+    item["selected"] = True
+    # Source identity survives transient failures; state is only an outcome.
+    if item.get("source") == "adopted":
+        return _prepare_adopted_target(ctx, state, target)
+    item["source"] = "new"
+    item["environment_id"] = _env_id(state, target)
+    item["failure"] = None
+    files = _ensure_files_dir(ctx, target)
+    item["files_dir"] = str(files)
+    service = ctx.service_for(target, state)
+    env_id = _env_id(state, target)
+    _config, lock = ctx.catalog()
+    reference = locked_reference(lock, target)
+    digest = lock["targets"][target]["manifest_digest"]
+    if service.store.exists(env_id):
+        return _reuse_existing_target(ctx, state, target, service, reference, files, desktop)
+    if not _ensure_target_image(ctx, state, target, reference, digest):
+        return False
+    return _create_new_target(
+        ctx, state, target, service, files,
+        network=network, desktop=desktop, no_portals=no_portals)
 
 
 def _validate_targets(ctx: Context, values: list[str]) -> list[str]:
@@ -2021,170 +2041,7 @@ def main(argv: list[str], *, context: Context | None = None,
 # --------------------------------------------------------------------------
 # Help
 
-_HELP = {
-    "init": {
-        "zh-CN": (
-            "unifier init [--target TARGET ...] [--none] [--desktop] [--network pasta|none] [--yes]",
-            [
-                ("--target TARGET", "选择发行版；可重复。只准备所选项，不拉取未选项。"),
-                ("--none", "明确选择空集合：只安装 CLI，容器数为 0。"),
-                ("--desktop", "显式创建桌面环境；默认无桌面，pasta + keep-id。"),
-                ("--network pasta|none", "默认 pasta，安装软件需要网络。"),
-                ("--yes", "跳过确认（非交互模式必须显式选择）。"),
-            ],
-            ["unifier init", "unifier init --target debian13 --target arch --yes"],
-        ),
-        "en": (
-            "unifier init [--target TARGET ...] [--none] [--desktop] [--network pasta|none] [--yes]",
-            [
-                ("--target TARGET", "select a distribution; repeatable. Only selected images are prepared."),
-                ("--none", "explicitly select nothing: CLI only, zero containers."),
-                ("--desktop", "explicitly create a desktop environment; default is headless pasta + keep-id."),
-                ("--network pasta|none", "defaults to pasta; package install needs network."),
-                ("--yes", "skip confirmation (non-interactive use still needs an explicit selection)."),
-            ],
-            ["unifier init", "unifier init --target debian13 --target arch --yes"],
-        ),
-    },
-    "configure": {
-        "zh-CN": (
-            "unifier configure [--target TARGET ...] [--none] [--desktop] [--yes]",
-            [
-                ("--target TARGET", "新的启用集合；取消勾选不停止、不删除已有容器。"),
-                ("--none", "停用全部快捷入口，但保留已有容器和数据。"),
-                ("--desktop", "新增项是否创建桌面环境；已存在项不会重建。"),
-            ],
-            ["unifier configure --target debian13", "unifier configure --none"],
-        ),
-        "en": (
-            "unifier configure [--target TARGET ...] [--none] [--desktop] [--yes]",
-            [
-                ("--target TARGET", "the new enabled set; unchecking never stops or deletes a container."),
-                ("--none", "disable all shortcuts while retaining existing containers and data."),
-                ("--desktop", "desktop choice for newly prepared items; existing items are not rebuilt."),
-            ],
-            ["unifier configure --target debian13", "unifier configure --none"],
-        ),
-    },
-    "list": {
-        "zh-CN": ("unifier list [--json]",
-                  [("--json", "输出稳定的机器字段。")],
-                  ["unifier list", "unifier list --json"]),
-        "en": ("unifier list [--json]",
-               [("--json", "emit stable machine fields.")],
-               ["unifier list", "unifier list --json"]),
-    },
-    "dirs": {
-        "zh-CN": ("unifier dirs [TARGET] [--json]",
-                  [("--json", "输出目标、目录、files 绑定和视图状态。")],
-                  ["unifier dirs", "unifier dirs debian13 --json"]),
-        "en": ("unifier dirs [TARGET] [--json]",
-               [("--json", "emit target, directories, files mount and view state.")],
-               ["unifier dirs", "unifier dirs debian13 --json"]),
-    },
-    "path": {
-        "zh-CN": ("unifier path TARGET --files [--writable]",
-                  [("--files", "只输出已核验的宿主共享目录。优先专用目录，其次唯一可用共享目录。"),
-                   ("--writable", "仅选择可写目录。")],
-                  ["unifier path debian13 --files"]),
-        "en": ("unifier path TARGET --files [--writable]",
-               [("--files", "print the verified private share or the only available shared directory."),
-                ("--writable", "select a writable directory only.")],
-               ["unifier path debian13 --files"]),
-    },
-    "ls": {
-        "zh-CN": ("unifier ls TARGET [GUEST_PATH] [--json]",
-                  [("GUEST_PATH", "客体绝对路径，默认 /；按客体语义解析链接和 ..。"),
-                   ("--json", "输出 path/entries/via 等稳定字段。")],
-                  ["unifier ls debian13", "unifier ls debian13 /usr"]),
-        "en": ("unifier ls TARGET [GUEST_PATH] [--json]",
-               [("GUEST_PATH", "absolute guest path, default /; symlinks and .. use guest semantics."),
-                ("--json", "emit stable path/entries/via fields.")],
-               ["unifier ls debian13", "unifier ls debian13 /usr"]),
-    },
-    "install": {
-        "zh-CN": ("unifier install [--target TARGET] [--exec PATH] [--app ID] [--package NAME] [--gui] [--register-only] FILE|PACKAGE ... [-- ARGS]",
-                  [
-                      ("--target", "只在已启用发行版中选择；未启用时提示 configure，不自动建实例。"),
-                      ("--exec PATH", "显式应用入口；可用路径或客体命令名。"),
-                      ("--app ID", "应用登记标识；默认取入口 basename。"),
-                      ("--package NAME", "本地包的已安装包名，用于从包文件发现入口。"),
-                      ("--register-only PACKAGE", "从一个已安装的软件包登记入口并发布菜单，适用于补发菜单。"),
-                      ("--gui", "声明桌面应用；无桌面容器会拒绝而不是静默运行。"),
-                      ("软件列表", "安装成功后写入宿主应用菜单。不改文件的默认打开方式；安装包标明不显示的入口不会写入。只有自动补运行库没有收敛时，包仍会登记并写入软件列表，但命令仍以失败退出。"),
-                  ],
-                  ["unifier install ./软件.deb --exec /usr/bin/freecad",
-                   "unifier install --target arch freecad --exec /usr/bin/freecad",
-                   "unifier install --register-only --target arch freecad"]),
-        "en": ("unifier install [--target TARGET] [--exec PATH] [--app ID] [--package NAME] [--gui] [--register-only] FILE|PACKAGE ... [-- ARGS]",
-               [
-                   ("--target", "only an enabled distribution is used; otherwise configure is required and no instance is created."),
-                   ("--exec PATH", "explicit application entry; a path or guest command name."),
-                   ("--app ID", "registered application id; defaults to the entry basename."),
-                   ("--package NAME", "installed package name for a local file, used for entry discovery."),
-                   ("--register-only PACKAGE", "register the entry and publish the menu for one installed package."),
-                   ("--gui", "declare a desktop application; a headless container is refused rather than run silently."),
-                   ("application menu", "a successful install adds a host menu entry. File associations stay unchanged, and an entry the package marks hidden is not added. When only the automatic runtime-library repair fails to converge, the package is still registered and added to the menu, while the command keeps its failing exit status."),
-               ],
-               ["unifier install ./software.deb --exec /usr/bin/freecad",
-                "unifier install --target arch freecad --exec /usr/bin/freecad",
-                "unifier install --register-only --target arch freecad"]),
-    },
-    "offer": {
-        "zh-CN": ("unifier offer FILE | --setup | --remove",
-                  [("--yes", "不询问，直接用 Unifier 安装。仅白名单跨派系包有效。"),
-                   ("--host", "不询问，交给宿主原来的打开方式。"),
-                   ("--keep-open", "在专用安装终端中保留安装结果，等回车关闭。"),
-                   ("--setup", "登记外来包的双击入口。宿主自己的包格式不登记。"),
-                   ("--remove", "恢复登记前的宿主打开方式。")],
-                  ["unifier offer ./软件.deb", "unifier offer --setup"]),
-        "en": ("unifier offer FILE | --setup | --remove",
-               [("--yes", "skip the question and install with Unifier. Only a cross-family whitelist package is accepted."),
-                ("--host", "skip the question and hand the file to the host opener."),
-                ("--keep-open", "keep the result in the installer terminal until Enter is pressed."),
-                ("--setup", "register the double-click entry for foreign packages. The host's own format is not registered."),
-                ("--remove", "restore the host openers saved before registration.")],
-               ["unifier offer ./software.deb", "unifier offer --setup"]),
-    },
-    "run": {
-        "zh-CN": ("unifier run [--target TARGET] APP [-- ARGS]",
-                  [("--target", "指定发行版；省略时要求应用只属于一个已启用发行版。")],
-                  ["unifier run --target arch freecad -- --help"]),
-        "en": ("unifier run [--target TARGET] APP [-- ARGS]",
-               [("--target", "choose a distribution; without it the app must exist in exactly one enabled distribution.")],
-               ["unifier run --target arch freecad -- --help"]),
-    },
-    "start": {
-        "zh-CN": ("unifier start TARGET",
-                  [], ["unifier start arch"]),
-        "en": ("unifier start TARGET", [], ["unifier start arch"]),
-    },
-    "stop": {
-        "zh-CN": ("unifier stop TARGET",
-                  [], ["unifier stop arch"]),
-        "en": ("unifier stop TARGET", [], ["unifier stop arch"]),
-    },
-    "adopt": {
-        "zh-CN": ("unifier adopt --target TARGET --root LEGACY_ROOT --environment ID [--json]",
-                  [("--root", "旧部署的安装根；只读取记录，不修改旧状态/挂载/菜单。"),
-                   ("--environment", "旧环境 ID，作为内部身份引用；用户面仍只按 target。")],
-                  ["unifier adopt --target debian13 --root /home/user/.local/share/multilinux --environment freecad"]),
-        "en": ("unifier adopt --target TARGET --root LEGACY_ROOT --environment ID [--json]",
-               [("--root", "legacy installation root; records are read only, old state/mounts/menus are not modified."),
-                ("--environment", "legacy environment id used as an internal identity reference; users still select only target.")],
-               ["unifier adopt --target debian13 --root /home/user/.local/share/multilinux --environment freecad"]),
-    },
-    "language": {
-        "zh-CN": ("unifier language [zh-CN|zh|en|auto] [--json]",
-                  [("zh-CN|zh", "持久选择中文。"), ("en", "持久选择英文。"),
-                   ("auto", "清除显式偏好，按 LC_ALL→LC_MESSAGES→LANG→locale 文件→英文 判断。")],
-                  ["unifier language", "unifier language zh-CN", "unifier language auto"]),
-        "en": ("unifier language [zh-CN|zh|en|auto] [--json]",
-               [("zh-CN|zh", "persist Chinese."), ("en", "persist English."),
-                ("auto", "clear the explicit preference and re-detect via LC_ALL→LC_MESSAGES→LANG→locale files→English.")],
-               ["unifier language", "unifier language en", "unifier language auto"]),
-    },
-}
+_HELP = i18n.HELP
 
 
 def help_command(argv: list[str], *, out=None, err=None, root: Path | None = None,

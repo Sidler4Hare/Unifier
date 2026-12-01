@@ -61,15 +61,10 @@ def validate_request_record(record) -> dict:
                         type_message=f"unknown request state: {state!r}",
                         unknown_message=f"unknown request state: {state!r}")
     for key in ("claimed_at", "expires_at"):
-        value = record.get(key)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise UnifierError(f"request {key} must be a number")
+        schema.require_number(record, key, f"request {key}")
     if record["expires_at"] <= record["claimed_at"]:
         raise UnifierError("request expires_at must be after claimed_at")
-    finished = record.get("finished_at")
-    if finished is not None and (isinstance(finished, bool)
-                                 or not isinstance(finished, (int, float))):
-        raise UnifierError("request finished_at must be a number or null")
+    schema.opt_number(record, "finished_at", "request finished_at")
     receipt = record.get("receipt")
     if receipt is not None and (not isinstance(receipt, dict) or not _json_safe(receipt)):
         raise UnifierError("request receipt must be a bounded JSON object")

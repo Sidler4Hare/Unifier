@@ -17,7 +17,6 @@ from unifier import schema
 from unifier.atomic_io import atomic_replace
 from unifier.clock import now_iso
 from unifier.errors import UnifierError
-from unifier.record_ids import validate_uuid
 
 
 SCHEMA_VERSION = 1
@@ -101,24 +100,6 @@ def _close_fds(*descriptors: int | None) -> None:
 
 def _now() -> str:
     return now_iso()
-
-
-def _canonical_uuid(value, label: str) -> str:
-    return validate_uuid(value, label)
-
-
-def _validate_relative(relative_path: str, label: str) -> list[str]:
-    if not isinstance(relative_path, str) or not relative_path:
-        raise UnifierError(f"{label} must be a non-empty string")
-    if relative_path.startswith("/"):
-        raise UnifierError(f"{label} must not be absolute")
-    if "\x00" in relative_path or "\n" in relative_path:
-        raise UnifierError(f"{label} contains an invalid character")
-    parts = relative_path.split("/")
-    if any(part in {"", ".", ".."} for part in parts):
-        raise UnifierError(
-            f"{label} must not contain empty, '.' or '..' components")
-    return parts
 
 
 def _mount_id(descriptor: int) -> int:
@@ -218,8 +199,8 @@ def _validate_plan_side(side, label: str) -> dict:
     schema.require_dict(side, f"{label} must be an object")
     for key in ("root_uuid", "management_domain", "access_policy", "locator", "relative_path"):
         _require(side, key, label)
-    _canonical_uuid(side["root_uuid"], f"{label} root_uuid")
-    _validate_relative(side["relative_path"], f"{label} relative_path")
+    schema.check_uuid(side["root_uuid"], f"{label} root_uuid")
+    schema.require_relative_parts(side["relative_path"], f"{label} relative_path")
     schema.require_abs_path(side["locator"], f"{label} locator must be an absolute path")
     policy = side["access_policy"]
     if policy not in {"read-only", "read-write"}:
@@ -290,7 +271,7 @@ def _validate_journal(record: dict) -> dict:
         version, max_version=SCHEMA_VERSION, exact=True, label="file operation journal",
         range_message=(f"file operation journal schema_version {version!r} is not supported "
                        f"(this build understands {SCHEMA_VERSION})"))
-    _canonical_uuid(_require(record, "operation_uuid", "journal"), "operation_uuid")
+    schema.check_uuid(_require(record, "operation_uuid", "journal"), "operation_uuid")
     schema.require_choice(
         record, "operation", OPERATIONS,
         type_message=f"unknown file operation: {record.get('operation')!r}",
@@ -324,7 +305,7 @@ def _validate_registry_record(record: dict) -> dict:
     schema.check_schema_version(
         record.get("schema_version"), max_version=REGISTRY_SCHEMA_VERSION,
         exact=True, label="file operation registry")
-    _canonical_uuid(_require(record, "operation_uuid", "registry record"), "operation_uuid")
+    schema.check_uuid(_require(record, "operation_uuid", "registry record"), "operation_uuid")
     schema.require_choice(
         record, "operation", OPERATIONS,
         type_message="registry record has an unknown operation",

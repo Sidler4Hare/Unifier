@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 from unifier.errors import UnifierError
-from unifier.record_ids import validate_uuid
 from unifier.identity import validate_binding
 from unifier.json_records import JsonRecordCollection
 from unifier.process_identity import process_stamp
@@ -17,6 +16,7 @@ from unifier.schema import (
     require_abs_path,
     require_dict,
     require_str,
+    require_uuid,
 )
 from unifier.view_journal import read_journal
 
@@ -35,10 +35,6 @@ _PATH_FIELDS = (
 )
 
 
-def _canonical_uuid(value, label):
-    return validate_uuid(value, f"view {label}", form="canonical lowercase UUID")
-
-
 def _absolute(value, label):
     return require_abs_path(value, f"view {label} must be an absolute path")
 
@@ -46,7 +42,7 @@ def _absolute(value, label):
 def validate_view_record(record: dict) -> dict:
     require_dict(record, "view record must be an object")
     check_schema_version(record.get("schema_version"), max_version=SCHEMA_VERSION, label="view", exact=True)
-    _canonical_uuid(record.get("view_uuid"), "view_uuid")
+    require_uuid(record, "view_uuid", "view view_uuid", form="canonical lowercase UUID")
     require_str(record, "environment_id", message="view environment_id must be a non-empty string")
     validate_binding(record.get("environment_binding"))
     if record.get("state") not in STATES:

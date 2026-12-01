@@ -20,7 +20,7 @@
       "name": "five CLI launchers",
       "entry": "bin/unifier, tools/unifier.py, tools/ml.py, python -m unifier, python -m multilinux",
       "callers": ["README.md", "src/unifier/shortcuts.py", "tools/install_unifier.py"],
-      "files": ["bin/unifier", "tools/unifier.py", "tools/ml.py", "src/unifier/__main__.py", "src/multilinux/__main__.py", "src/unifier/application_install.py"],
+      "files": ["bin/unifier", "tools/unifier.py", "tools/ml.py", "src/unifier/__main__.py", "src/multilinux/__main__.py", "src/unifier/application_install.py", "src/unifier/i18n_catalogs.json"],
       "tests": ["tests/test_cli_shortcuts.py", "tests/test_release_install.py"],
       "status": "compatibility"
     },
@@ -183,7 +183,6 @@
     "unifier.file_operation_publish:_TargetPublish:_resume_before_publish": {"lines": 129, "cc": 26, "args": 2},
     "unifier.file_operations:FileOperations:_new_record": {"lines": 94, "cc": 7, "args": 13},
     "unifier.file_routes:FileRoutes:_resolve": {"lines": 125, "cc": 25, "args": 3},
-    "unifier.kdialog_args:parse_args": {"lines": 44, "cc": 31, "args": 1},
     "unifier.kdialog_portal:guest_paths": {"lines": 32, "cc": 31, "args": 3},
     "unifier.portal_delivery:SelectionStore:__init__": {"lines": 30, "cc": 6, "args": 10},
     "unifier.portal_file_bridge:Relay:__init__": {"lines": 32, "cc": 2, "args": 12},
@@ -198,11 +197,8 @@
     "unifier.service:EnvironmentService:resume_create": {"lines": 32, "cc": 13, "args": 10},
     "unifier.service:EnvironmentService:add_app": {"lines": 42, "cc": 5, "args": 13},
     "unifier.service:EnvironmentService:export_app": {"lines": 56, "cc": 7, "args": 11},
-    "unifier.shortcuts:_target_runtime_facts": {"lines": 103, "cc": 41, "args": 3},
-    "unifier.shortcuts:_prepare_target": {"lines": 170, "cc": 31, "args": 6},
     "unifier.shortcuts:build_context": {"lines": 11, "cc": 5, "args": 11},
     "unifier.view_backend:ViewBackend:__init__": {"lines": 77, "cc": 14, "args": 12},
-    "unifier.view_broker:main": {"lines": 131, "cc": 24, "args": 1},
-    "unifier.zenity_args:parse_args": {"lines": 51, "cc": 40, "args": 1}
+    "unifier.view_broker:main": {"lines": 131, "cc": 24, "args": 1}
   }
 }

@@ -85,6 +85,31 @@ class SchemaTests(unittest.TestCase):
 
         self.assertEqual(PreSetCodeError("msg").code, "CUSTOM")
 
+    def test_uuid_bool_number_and_relative_parts_helpers(self):
+        uid = "12345678-1234-5678-abcd-567812345678"
+        self.assertEqual(schema.require_uuid({"u": uid}, "u"), uid)
+        self.assertIsNone(schema.opt_uuid({}, "u"))
+        self.assertIsNone(schema.opt_uuid({"u": None}, "u"))
+        for bad in (123, "not-a-uuid", uid.upper()):
+            with self.assertRaises(UnifierError):
+                schema.check_uuid(bad, "item")
+
+        self.assertIs(schema.require_bool({"b": True}, "b"), True)
+        for bad in (1, "true", None):
+            with self.assertRaises(UnifierError):
+                schema.require_bool({"b": bad}, "b")
+
+        self.assertEqual(schema.require_number({"x": 1.5}, "x"), 1.5)
+        self.assertIsNone(schema.opt_number({"x": None}, "x"))
+        for bad in (True, False, "1", float("nan"), float("inf")):
+            with self.assertRaises(UnifierError):
+                schema.require_number({"x": bad}, "x")
+
+        self.assertEqual(schema.require_relative_parts("a/b/c", "rel"), ["a", "b", "c"])
+        for bad in ("", "/abs", "a/../b", "a/./b", "a//b", "a/\x00b", "a/\nb"):
+            with self.assertRaises(UnifierError):
+                schema.require_relative_parts(bad, "rel")
+
 
 if __name__ == "__main__":
     unittest.main()

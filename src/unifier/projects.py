@@ -13,16 +13,17 @@ import re
 import uuid
 
 from unifier.errors import UnifierError
-from unifier.record_ids import validate_uuid
 from unifier.identity import binding_for, validate_binding
 from unifier.json_records import JsonRecordCollection
 from unifier.schema import (
     check_choice,
     check_schema_version,
+    check_uuid,
     require_abs_path,
     require_choice,
     require_dict,
     require_str,
+    require_uuid,
 )
 
 
@@ -30,10 +31,6 @@ SCHEMA_VERSION = 1
 INTENTS = {"edit", "view"}
 ACCESS_POLICIES = {"read-only", "read-write"}
 ALIAS = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
-
-
-def _canonical_uuid(value, label: str) -> str:
-    return validate_uuid(value, f"project {label}")
 
 
 def _validate_alias(alias) -> str | None:
@@ -54,7 +51,7 @@ def _validate_intent_handlers(value) -> dict:
     for intent, handler_uuid in value.items():
         if intent not in INTENTS:
             raise UnifierError(f"unknown project intent: {intent!r}")
-        handlers[intent] = _canonical_uuid(handler_uuid, "handler_uuid")
+        handlers[intent] = check_uuid(handler_uuid, "project handler_uuid")
     return handlers
 
 
@@ -90,9 +87,9 @@ def validate_default_save_root(root_record: dict, path: str) -> str:
 def validate_project_record(record) -> dict:
     require_dict(record, "project record must be a JSON object")
     check_schema_version(record.get("schema_version"), max_version=SCHEMA_VERSION, label="project", exact=True)
-    _canonical_uuid(record.get("project_uuid"), "project_uuid")
+    require_uuid(record, "project_uuid", "project project_uuid")
     _validate_alias(record.get("alias"))
-    _canonical_uuid(record.get("root_uuid"), "root_uuid")
+    require_uuid(record, "root_uuid", "project root_uuid")
     require_abs_path(
         record.get("default_save_root"),
         "project default_save_root must be a normalized absolute path",
@@ -181,7 +178,7 @@ def build_project(root_record: dict, environment_record: dict, *, alias=None,
         "schema_version": SCHEMA_VERSION,
         "project_uuid": str(uuid.uuid4()),
         "alias": _validate_alias(alias),
-        "root_uuid": _canonical_uuid(root_record["root_uuid"], "root_uuid"),
+        "root_uuid": check_uuid(root_record["root_uuid"], "project root_uuid"),
         "default_save_root": path,
         "access_policy": access_policy,
         "environment_binding": binding,

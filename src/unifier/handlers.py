@@ -13,18 +13,20 @@ import re
 import uuid
 
 from unifier.errors import UnifierError
-from unifier.record_ids import validate_uuid
 from unifier.identity import validate_binding
 from unifier.json_records import JsonRecordCollection
 from unifier.projects import INTENTS
 from unifier.schema import (
     check_choice,
     check_schema_version,
+    check_uuid,
+    require_abs_path,
     require_choice,
     require_dict,
     require_sha256,
     require_str,
     require_str_list,
+    require_uuid,
 )
 
 
@@ -34,10 +36,6 @@ SAVE_CAPABILITIES = {"explicit-path", "dialog-adapter", "unknown"}
 FILE_MODES = {"append", "template"}
 ALIAS = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
 FILE_TOKEN = "{file}"
-
-
-def _canonical_uuid(value, label: str) -> str:
-    return validate_uuid(value, f"handler {label}")
 
 
 def _validate_alias(alias) -> str | None:
@@ -111,12 +109,12 @@ def _file_argument(argv_template) -> dict:
 def validate_handler_record(record) -> dict:
     require_dict(record, "handler record must be a JSON object")
     check_schema_version(record.get("schema_version"), max_version=SCHEMA_VERSION, label="handler", exact=True)
-    _canonical_uuid(record.get("handler_uuid"), "handler_uuid")
+    require_uuid(record, "handler_uuid", "handler handler_uuid")
     _validate_alias(record.get("alias"))
     _choice(record.get("intent"), INTENTS, "intent")
     _choice(record.get("provider"), PROVIDERS, "provider")
     require_str(record, "app_id", message="handler app_id must be a non-empty string")
-    _canonical_uuid(record.get("app_instance_uuid"), "app_instance_uuid")
+    require_uuid(record, "app_instance_uuid", "handler app_instance_uuid")
     validate_binding(record.get("app_binding"))
     require_sha256(
         record.get("execution_fingerprint"),
@@ -186,7 +184,7 @@ def build_handler(launch: dict, *, intent: str, save_capability: str,
         raise UnifierError("application record has no id")
     instance = launch.get("app_instance_uuid")
     try:
-        _canonical_uuid(instance, "app_instance_uuid")
+        check_uuid(instance, "handler app_instance_uuid")
     except UnifierError as exc:
         raise UnifierError(
             "application launch has no app instance UUID; remove and re-add the "
@@ -216,8 +214,7 @@ def build_handler(launch: dict, *, intent: str, save_capability: str,
 
 def render_argv(handler: dict, launch: dict, file_path: str) -> list[str]:
     """Build a literal argv array; no shell or PATH lookup is involved."""
-    if not isinstance(file_path, str) or not file_path.startswith("/"):
-        raise UnifierError("file argument must be an absolute host path")
+    require_abs_path(file_path, "file argument must be an absolute host path")
     argument = validate_file_argument(handler.get("file_argument"))
     if argument["mode"] == "append":
         return [*launch["argv"], file_path]

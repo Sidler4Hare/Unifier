@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+import math
 import os
 import re
+import uuid
 
 from unifier.errors import ERR_INVALID_RECORD, UnifierError
 
@@ -190,3 +192,93 @@ def check_schema_version(value, *, max_version: int, min_version: int = 1,
     if value < min_version or value > max_version:
         _raise(error_cls, range_message or f"{label} schema_version {value!r} is not supported", code)
     return value
+
+
+def check_uuid(value, label: str, *, form: str = "the canonical lowercase UUID form",
+               not_str_message: str | None = None, invalid_message: str | None = None,
+               form_message: str | None = None,
+               error_cls=UnifierError, code: str | None = ERR_INVALID_RECORD) -> str:
+    """Validate a canonical lowercase UUID string."""
+    if not isinstance(value, str):
+        _raise(error_cls, not_str_message or f"{label} must be a string", code)
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError) as exc:
+        msg = invalid_message or f"{label} is not a UUID: {value!r}"
+        if issubclass(error_cls, UnifierError) and code is not None:
+            raise error_cls(msg, code=code) from exc
+        raise error_cls(msg) from exc
+    if str(parsed) != value:
+        _raise(error_cls, form_message or f"{label} must be {form}", code)
+    return value
+
+
+def require_uuid(mapping: Mapping, key: str, label: str | None = None, **kwargs) -> str:
+    """Require ``mapping[key]`` to be a canonical lowercase UUID string."""
+    return check_uuid(mapping.get(key), label or key, **kwargs)
+
+
+def opt_uuid(mapping: Mapping, key: str, label: str | None = None, *,
+             allow_none: bool = True, **kwargs) -> str | None:
+    """Validate an optional canonical lowercase UUID field when present."""
+    if key not in mapping:
+        return None
+    value = mapping[key]
+    if value is None and allow_none:
+        return None
+    return check_uuid(value, label or key, **kwargs)
+
+
+def require_bool(mapping: Mapping, key: str, label: str | None = None, *,
+                 message: str | None = None,
+                 error_cls=UnifierError, code: str | None = ERR_INVALID_RECORD) -> bool:
+    """Require ``mapping[key]`` to be a boolean."""
+    value = mapping.get(key)
+    if not isinstance(value, bool):
+        _raise(error_cls, message or f"{label or key} must be a boolean", code)
+    return value
+
+
+def _is_real_number(value) -> bool:
+    return (isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def require_number(mapping: Mapping, key: str, label: str | None = None, *,
+                   message: str | None = None,
+                   error_cls=UnifierError, code: str | None = ERR_INVALID_RECORD) -> int | float:
+    """Require ``mapping[key]`` to be a finite int or float (never a bool)."""
+    value = mapping.get(key)
+    if not _is_real_number(value):
+        _raise(error_cls, message or f"{label or key} must be a number", code)
+    return value
+
+
+def opt_number(mapping: Mapping, key: str, label: str | None = None, *,
+               allow_none: bool = True, message: str | None = None,
+               error_cls=UnifierError, code: str | None = ERR_INVALID_RECORD) -> int | float | None:
+    """Validate an optional finite number field (never a bool)."""
+    if key not in mapping:
+        return None
+    value = mapping[key]
+    if value is None and allow_none:
+        return None
+    if not _is_real_number(value):
+        _raise(error_cls, message or f"{label or key} must be a number or null", code)
+    return value
+
+
+def require_relative_parts(value, label: str, *,
+                           error_cls=UnifierError, code: str | None = ERR_INVALID_RECORD) -> list[str]:
+    """Validate a safe relative POSIX path and return its non-empty path components."""
+    if not isinstance(value, str) or not value:
+        _raise(error_cls, f"{label} must be a non-empty string", code)
+    if value.startswith("/"):
+        _raise(error_cls, f"{label} must not be absolute", code)
+    if "\x00" in value or "\n" in value:
+        _raise(error_cls, f"{label} contains an invalid character", code)
+    parts = value.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        _raise(error_cls, f"{label} must not contain empty, '.' or '..' components", code)
+    return parts

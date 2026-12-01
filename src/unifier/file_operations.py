@@ -31,6 +31,7 @@ from pathlib import Path
 import stat
 import uuid
 
+from unifier import schema
 from unifier.errors import UnifierError
 from unifier.file_operation_cleanup import _SourceCleanup
 from unifier.file_operation_journal import (
@@ -46,7 +47,6 @@ from unifier.file_operation_journal import (
     _READ_FLAGS,
     _Reconcile,
     _atomic_write_json,
-    _canonical_uuid,
     _close_fds,
     _mount_id,
     _now,
@@ -55,7 +55,6 @@ from unifier.file_operation_journal import (
     _stat_version,
     _validate_journal,
     _validate_registry_record,
-    _validate_relative,
 )
 from unifier.file_operation_publish import _TargetPublish
 from unifier.json_records import JsonRecordCollection
@@ -333,8 +332,8 @@ class FileOperations(_TargetPublish, _SourceCleanup):
 
     def _validate_request(self, source_root_uuid: str, source_relative: str,
                           target_root_uuid: str, target_relative: str):
-        source_parts = _validate_relative(source_relative, "source relative_path")
-        target_parts = _validate_relative(target_relative, "target relative_path")
+        source_parts = schema.require_relative_parts(source_relative, "source relative_path")
+        target_parts = schema.require_relative_parts(target_relative, "target relative_path")
         source_record = self._root_record(source_root_uuid, "source")
         target_record = self._root_record(target_root_uuid, "target")
         if target_record["access_policy"] != "read-write":
@@ -749,7 +748,7 @@ class FileOperations(_TargetPublish, _SourceCleanup):
 
     def recover(self, operation_uuid: str | None = None) -> list[dict]:
         if operation_uuid is not None:
-            operation_uuid = _canonical_uuid(operation_uuid, "operation_uuid")
+            operation_uuid = schema.check_uuid(operation_uuid, "operation_uuid")
             identifiers = [operation_uuid]
         else:
             self._ensure_directories()
@@ -847,7 +846,7 @@ class FileOperations(_TargetPublish, _SourceCleanup):
 
     def status(self, operation_uuid: str | None = None) -> list[dict]:
         if operation_uuid is not None:
-            identifier = _canonical_uuid(operation_uuid, "operation_uuid")
+            identifier = schema.check_uuid(operation_uuid, "operation_uuid")
             identifiers = [identifier]
         else:
             self._ensure_directories()
@@ -863,6 +862,6 @@ class FileOperations(_TargetPublish, _SourceCleanup):
         return results
 
     def operation(self, operation_uuid: str) -> dict:
-        identifier = _canonical_uuid(operation_uuid, "operation_uuid")
+        identifier = schema.check_uuid(operation_uuid, "operation_uuid")
         record = self._read_journal(identifier)
         return self._public(record)

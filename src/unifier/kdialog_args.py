@@ -40,11 +40,7 @@ def _filters(text):
     return tuple(entries)
 
 
-def parse_args(argv):
-    if len(argv) > 24 or any(len(arg) > 4096 or "\0" in arg for arg in argv):
-        raise ValueError("kdialog arguments exceed the supported bounds")
-    if argv == ["--version"]:
-        return None
+def _parse_switches(argv) -> tuple[dict, list[str]]:
     switches = {}
     positionals = []
     parse_switches = True
@@ -68,6 +64,22 @@ def parse_args(argv):
         else:
             parse_switches = False
             positionals.append(arg)
+    return switches, positionals
+
+
+def _parse_xid(xid: str) -> str:
+    if not re.fullmatch(r"[0-9]{1,10}", xid) or int(xid) > 0xffffffff:
+        raise ValueError("kdialog parent must be an X11 window ID")
+    number = int(xid)
+    return f"x11:{number:x}" if number else ""
+
+
+def parse_args(argv):
+    if len(argv) > 24 or any(len(arg) > 4096 or "\0" in arg for arg in argv):
+        raise ValueError("kdialog arguments exceed the supported bounds")
+    if argv == ["--version"]:
+        return None
+    switches, positionals = _parse_switches(argv)
     modes = [mode for key, mode in _MODES.items() if key in switches]
     if len(modes) != 1 or not 1 <= len(positionals) <= (1 if modes == ["folder"] else 2):
         raise ValueError("expected one kdialog file operation and a start path")
@@ -75,12 +87,6 @@ def parse_args(argv):
     multiple = "--multiple" in switches
     if multiple != ("--separate-output" in switches) or (multiple and mode != "open"):
         raise ValueError("kdialog multiple selection requires separate output and open mode")
-    parent = ""
-    if "--parent" in switches:
-        xid = switches["--parent"]
-        if not re.fullmatch(r"[0-9]{1,10}", xid) or int(xid) > 0xffffffff:
-            raise ValueError("kdialog parent must be an X11 window ID")
-        if int(xid):
-            parent = f"x11:{int(xid):x}"
+    parent = _parse_xid(switches["--parent"]) if "--parent" in switches else ""
     return DialogRequest(mode, switches.get("--title", ""), parent, multiple,
                          positionals[0], _filters(positionals[1]) if len(positionals) == 2 else ())

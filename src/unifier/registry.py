@@ -24,7 +24,6 @@ from unifier import schema
 from unifier.atomic_io import atomic_replace
 from unifier.clock import now_iso
 from unifier.errors import UnifierError
-from unifier.record_ids import validate_uuid
 from unifier.root_identity import observe_root, resolve_identity, validate_identity
 
 
@@ -58,10 +57,6 @@ def _choice(value, allowed: set[str], label: str) -> str:
         value, allowed, f"data root {label}", unknown_message=f"unknown data root {label}: {value!r}")
 
 
-def _canonical_root_uuid(value) -> str:
-    return validate_uuid(value, "data root root_uuid")
-
-
 def _validate_source_view(source_view, record: dict, cleanup_policy: str, locator: str) -> None:
     schema.require_dict(source_view, "data root source_view must be an object")
     if record["backend"] != "local-directory":
@@ -70,7 +65,7 @@ def _validate_source_view(source_view, record: dict, cleanup_policy: str, locato
         raise UnifierError("a read-only FUSE source view must be registered read-only")
     if cleanup_policy != "retain":
         raise UnifierError("a read-only FUSE source view can never carry source-cleanup rights")
-    _canonical_root_uuid(source_view.get("view_uuid"))
+    schema.require_uuid(source_view, "view_uuid", "data root root_uuid")
     from unifier.identity import validate_binding
     validate_binding(source_view.get("environment_binding"))
     mountpoint = schema.require_abs_path(
@@ -89,7 +84,7 @@ def _validate_record(record) -> dict:
         version, max_version=SCHEMA_VERSION, exact=True, label="data root",
         range_message=(f"data root schema_version {version} is not supported "
                        f"(this build understands {SCHEMA_VERSION})"))
-    _canonical_root_uuid(record["root_uuid"])
+    schema.check_uuid(record["root_uuid"], "data root root_uuid")
     _choice(record["management_domain"], MANAGEMENT_DOMAINS, "management domain")
     _choice(record["backend"], BACKENDS, "backend")
     _choice(record["access_policy"], ACCESS_POLICIES, "access policy")

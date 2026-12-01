@@ -2,8 +2,8 @@
 
 import hashlib
 from pathlib import Path
-import uuid
 
+from unifier import schema
 from unifier.errors import UnifierError
 from unifier.json_records import JsonRecordCollection
 
@@ -24,39 +24,36 @@ def _read(path: Path) -> bytes | None:
 
 
 def validate_integration_record(record) -> dict:
-    if not isinstance(record, dict):
-        raise UnifierError("desktop integration record must be a JSON object")
+    schema.require_dict(record, "desktop integration record must be a JSON object")
     version = record.get("schema_version")
-    if isinstance(version, bool) or not isinstance(version, int) or version != SCHEMA_VERSION:
-        raise UnifierError(f"desktop integration schema_version {version!r} is not supported")
+    schema.check_schema_version(
+        version, max_version=SCHEMA_VERSION, exact=True,
+        type_message=f"desktop integration schema_version {version!r} is not supported",
+        range_message=f"desktop integration schema_version {version!r} is not supported")
     for key in ("integration_uuid", "project_uuid"):
-        value = record.get(key)
-        try:
-            parsed = uuid.UUID(value)
-        except (ValueError, AttributeError, TypeError) as exc:
-            raise UnifierError(f"desktop integration {key} is not a UUID") from exc
-        if str(parsed) != value:
-            raise UnifierError(f"desktop integration {key} is not canonical")
-    if record.get("state") not in STATES:
-        raise UnifierError(f"unknown desktop integration state: {record.get('state')!r}")
+        schema.require_uuid(
+            record, key,
+            not_str_message=f"desktop integration {key} is not a UUID",
+            invalid_message=f"desktop integration {key} is not a UUID",
+            form_message=f"desktop integration {key} is not canonical")
+    state = record.get("state")
+    schema.check_choice(state, STATES, "desktop integration state",
+                        type_message=f"unknown desktop integration state: {state!r}",
+                        unknown_message=f"unknown desktop integration state: {state!r}")
     files = record.get("files")
     if not isinstance(files, list) or not files:
         raise UnifierError("desktop integration files must be a non-empty list")
     for item in files:
-        if not isinstance(item, dict):
-            raise UnifierError("desktop integration file entry must be an object")
+        schema.require_dict(item, "desktop integration file entry must be an object")
         for key in ("role", "path", "after", "after_sha256"):
-            if not isinstance(item.get(key), str) or not item[key]:
-                raise UnifierError(f"desktop integration file {key} is missing")
-        if item["before"] is not None and not isinstance(item["before"], str):
-            raise UnifierError("desktop integration before bytes are invalid")
-        if item["before_sha256"] is not None and not isinstance(item["before_sha256"], str):
-            raise UnifierError("desktop integration before hash is invalid")
-        if not item["path"].startswith("/"):
-            raise UnifierError("desktop integration paths must be absolute")
+            schema.require_str(item, key, message=f"desktop integration file {key} is missing")
+        schema.opt_str(item, "before", allow_none=True,
+                       message="desktop integration before bytes are invalid")
+        schema.opt_str(item, "before_sha256", allow_none=True,
+                       message="desktop integration before hash is invalid")
+        schema.require_abs_path(item["path"], "desktop integration paths must be absolute")
     for key in ("created_at", "updated_at"):
-        if not isinstance(record.get(key), str) or not record.get(key):
-            raise UnifierError(f"desktop integration {key} must be a string")
+        schema.require_str(record, key, message=f"desktop integration {key} must be a string")
     return record
 
 
