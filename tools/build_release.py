@@ -24,6 +24,40 @@ from unifier import __version__
 
 SOURCE_DIRS = ("src", "tools", "tests", "config", "fixtures", "bin", "docs", "设计")
 SOURCE_FILES = ("README.md", "README.zh-CN.md", "pyproject.toml", "HANDOFF.md", "AGENTS.md", ".gitignore", ".gitattributes")
+RUNTIME_DIRS = ("bin", "src")
+RUNTIME_FILES = (
+    "config/targets.toml",
+    "config/images.lock.json",
+    "tools/install_unifier.py",
+    "tools/unifier.py",
+    "tools/ml.py",
+    "pyproject.toml",
+    "README.md",
+    "README.zh-CN.md",
+)
+PROFILES = ("full", "runtime")
+_RUNTIME_VERIFY_SCRIPT = """
+import ast, importlib, os, subprocess, sys
+from pathlib import Path
+root = Path.cwd()
+py_files = [p for p in root.rglob("*.py") if "__pycache__" not in p.parts]
+for p in py_files:
+    ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+count = 0
+for p in sorted((root / "src/multilinux").glob("*.py")):
+    if p.stem in {"__init__", "__main__"}:
+        continue
+    assert importlib.import_module("multilinux." + p.stem) is importlib.import_module("unifier." + p.stem), p
+    count += 1
+for cmd in ([sys.executable, "tools/unifier.py", "--help"],
+            [sys.executable, "tools/ml.py", "--help"],
+            [sys.executable, "-m", "unifier", "--help"],
+            [sys.executable, "-m", "multilinux", "--help"],
+            [str(root / "bin/unifier"), "--help"],
+            [str(root / "bin/unifier"), "--version"]):
+    subprocess.run(cmd, cwd=root, check=True, stdout=subprocess.DEVNULL)
+print(f"PASS runtime bundle: {len(py_files)} py files, {count} aliases, 5 CLI launchers")
+"""
 WPS_DESTINATION = "src/unifier/wps_portal_assets"
 WPS_SOURCE_VERSION = "0.0.8b1+render.1.portal.2.install.1.media.1.desktop.1"
 WPS_SOURCE_MANIFEST_SHA256 = "b66a51299aa3dbbf63e99a6f71148b928af4156f457aaf6745da74902507187c"
@@ -152,10 +186,41 @@ def _file_record(content: bytes, mode: int) -> dict:
     return {"kind": "file", "sha256": hashlib.sha256(content).hexdigest(), "mode": mode}
 
 
+def _collect_paths(root: Path, profile: str) -> list[Path]:
+    if profile not in PROFILES:
+        raise ValueError(f"unsupported release profile: {profile!r}")
+    dirs = SOURCE_DIRS if profile == "full" else RUNTIME_DIRS
+    files = SOURCE_FILES if profile == "full" else RUNTIME_FILES
+    paths = []
+    for directory in dirs:
+        paths.extend(p for p in (root / directory).rglob("*")
+                     if (p.is_file() or p.is_symlink()) and "__pycache__" not in p.parts
+                     and p.suffix != ".pyc")
+    paths.extend(root / p for p in files)
+    return paths
+
+
+def _verify_runtime_extracted(extracted: Path, environment: dict[str, str], log_path: Path) -> None:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from tools.check_repo import verify_bundle
+
+    verify_bundle(extracted)
+    with log_path.open("w") as log:
+        completed = subprocess.run(
+            [sys.executable, "-c", _RUNTIME_VERIFY_SCRIPT],
+            cwd=extracted, env=environment, stdout=log, stderr=subprocess.STDOUT,
+        )
+    completed.check_returncode()
+
+
 def build(output: Path, *, candidate_version: str | None = None,
-          candidate_inputs: Path | None = None, candidate_source_manifest: Path | None = None) -> dict:
+          candidate_inputs: Path | None = None, candidate_source_manifest: Path | None = None,
+          profile: str = "full") -> dict:
+    if profile not in PROFILES:
+        raise ValueError(f"unsupported release profile: {profile!r}")
     if (candidate_version, candidate_inputs, candidate_source_manifest) == (None, None, None):
-        return _build(output, ROOT, __version__)
+        return _build(output, ROOT, __version__, profile=profile)
     if candidate_version is None or candidate_inputs is None or candidate_source_manifest is None:
         raise ValueError("candidate version, inputs and source manifest must be supplied together")
     suffix = r"(?:\+[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?"
@@ -166,24 +231,21 @@ def build(output: Path, *, candidate_version: str | None = None,
     with tempfile.TemporaryDirectory(prefix="unifier-release-source-") as temporary:
         root = Path(temporary) / "source"
         _candidate_snapshot(root, revision)
-        return _build(output, root, candidate_version, revision=revision, assets=assets)
+        return _build(output, root, candidate_version, revision=revision, assets=assets, profile=profile)
 
 
 def _build(output: Path, root: Path, version: str, *, revision: str | None = None,
-           assets: dict | None = None) -> dict:
+           assets: dict | None = None, profile: str = "full") -> dict:
     name = f"unifier-{version}"
     sidecars = [output, Path(str(output) + ".sha256"), Path(str(output) + ".manifest.json"),
                 Path(str(output) + ".validation.log")]
     if any(p.exists() or p.is_symlink() for p in sidecars):
         raise FileExistsError("refusing to overwrite release files; choose a new output path")
-    paths = []
-    for directory in SOURCE_DIRS:
-        paths.extend(p for p in (root / directory).rglob("*")
-                     if (p.is_file() or p.is_symlink()) and "__pycache__" not in p.parts
-                     and p.suffix != ".pyc")
-    paths.extend(root / p for p in SOURCE_FILES)
+    paths = _collect_paths(root, profile)
     manifest = {"schema_version": 1, "version": version,
                 "source_kind": "git-candidate" if revision else "working-tree", "files": {}}
+    if profile != "full":
+        manifest["bundle_profile"] = profile
     snapshots = {}
     for path in sorted(paths):
         relative = path.relative_to(root).as_posix()
@@ -253,31 +315,42 @@ def _build(output: Path, root: Path, version: str, *, revision: str | None = Non
                     raise ValueError(f"extracted WPS asset differs: {relative}")
         environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
                        "LC_ALL": "C", "LANG": "C", "PYTHONPATH": str(extracted / "src")}
-        with sidecars[3].open("w") as log:
-            completed = subprocess.run([sys.executable, "tools/check_repo.py"], cwd=extracted,
-                                       env=environment, stdout=log, stderr=subprocess.STDOUT)
-        completed.check_returncode()
+        if profile == "runtime":
+            _verify_runtime_extracted(extracted, environment, sidecars[3])
+        else:
+            with sidecars[3].open("w") as log:
+                completed = subprocess.run([sys.executable, "tools/check_repo.py"], cwd=extracted,
+                                           env=environment, stdout=log, stderr=subprocess.STDOUT)
+            completed.check_returncode()
         output.write_bytes(candidate.read_bytes())
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
     sidecars[1].write_text(f"{digest}  {output.name}\n")
     sidecars[2].write_bytes(payload)
-    return {"version": version, "path": str(output), "sha256": digest,
-            "source_files": len(manifest["files"]), "independent_extracted_check": "passed", **provenance}
+    result = {"version": version, "path": str(output), "sha256": digest,
+              "source_files": len(manifest["files"]), "independent_extracted_check": "passed", **provenance}
+    if profile != "full":
+        result["bundle_profile"] = profile
+    return result
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--profile", choices=PROFILES, default="full",
+                        help="full source archive (default) or stripped runtime archive")
     parser.add_argument("--candidate-version", help="version for a clean committed source candidate")
     parser.add_argument("--candidate-inputs", type=Path, help="directory with the four frozen WPS assets")
     parser.add_argument("--candidate-source-manifest", type=Path, help="frozen desktop release manifest")
     args = parser.parse_args()
-    output = args.output or ROOT / "artifacts" / f"unifier-{args.candidate_version or __version__}.tar.gz"
+    version_tag = args.candidate_version or __version__
+    default_name = f"unifier-{version_tag}-runtime.tar.gz" if args.profile == "runtime" else f"unifier-{version_tag}.tar.gz"
+    output = args.output or ROOT / "artifacts" / default_name
     try:
         print(json.dumps(build(
             output.absolute(), candidate_version=args.candidate_version,
             candidate_inputs=args.candidate_inputs,
-            candidate_source_manifest=args.candidate_source_manifest), ensure_ascii=False, indent=2))
+            candidate_source_manifest=args.candidate_source_manifest,
+            profile=args.profile), ensure_ascii=False, indent=2))
     except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
         print(f"release build failed: {exc}", file=sys.stderr)
         return 1

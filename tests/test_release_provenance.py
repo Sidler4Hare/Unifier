@@ -223,3 +223,34 @@ class ReleaseProvenance(unittest.TestCase):
                                     candidate_source_manifest=source_manifest)
         self.assertFalse(output.exists())
         self.check.assert_not_called()
+
+    def test_runtime_profile_excludes_dev_scaffolding_and_verifies_entrypoints(self):
+        for rel in build_release.RUNTIME_FILES:
+            target = self.root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"fixture {rel}\n")
+        (self.root / "src/unifier").mkdir(parents=True, exist_ok=True)
+        (self.root / "src/unifier/__init__.py").write_text('__version__ = "1.2.3.dev0"\n')
+        (self.root / "tests/test_sample.py").write_text("pass\n")
+        (self.root / "docs/note.md").write_text("doc\n")
+        (self.root / "fixtures/sample.txt").write_text("fix\n")
+        (self.root / "tools/offline_test_guard.py").write_text("guard\n")
+
+        result = build_release.build(self.work / "runtime.tar.gz", profile="runtime")
+        self.assertEqual(result["bundle_profile"], "runtime")
+        self.check.assert_called_once()
+
+        with tarfile.open(result["path"]) as archive:
+            archive.extractall(self.work / "runtime-unpacked", filter="data")
+        extracted = self.work / "runtime-unpacked/unifier-1.2.3.dev0"
+        manifest = json.loads((extracted / "BUNDLE-MANIFEST.json").read_text())
+        self.assertEqual(manifest["bundle_profile"], "runtime")
+        for expected in ("bin/tool", "src/unifier/__init__.py", "tools/unifier.py",
+                         "tools/ml.py", "tools/install_unifier.py", "config/targets.toml"):
+            self.assertIn(expected, manifest["files"])
+        for excluded in ("tests/test_sample.py", "docs/note.md", "fixtures/sample.txt",
+                         "tools/offline_test_guard.py", "AGENTS.md", "HANDOFF.md"):
+            self.assertNotIn(excluded, manifest["files"])
+            self.assertFalse((extracted / excluded).exists())
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify_bundle(extracted)
