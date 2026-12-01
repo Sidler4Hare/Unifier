@@ -1,9 +1,12 @@
 """Private paths and bounded resource diagnostics shared by test supervisors."""
 from contextlib import contextmanager
+import json
 import math
 import os
 from pathlib import Path
+import subprocess
 import tempfile
+import time
 
 
 SESSION_VARIABLES = ('DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS',
@@ -107,3 +110,41 @@ def offline_environment(root, private, temporary, extra=None):
                PYTHONPATH=os.pathsep.join(str(root / p) for p in ('src', 'tests', '.')))
     env.update(extra)
     return env
+
+
+def atomic_write_json(path: Path, value, *, suffix: str = '.tmp') -> None:
+    path = Path(path)
+    temporary = path.with_suffix(path.suffix + suffix)
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2))
+    os.replace(temporary, path)
+
+
+def show_user_unit(unit: str, properties, *, timeout: int = 12, tail_stderr: bool = False) -> dict[str, str]:
+    argv = ['systemctl', '--user', 'show', unit]
+    for prop in properties:
+        argv.extend(('-p', prop))
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    if result.returncode and 'not found' not in result.stderr:
+        detail = result.stderr[-300:] if tail_stderr else result.stderr[:300]
+        raise RuntimeError(detail)
+    return dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+
+
+def read_proc_identity(pid: int) -> dict:
+    raw = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    group = Path(f'/proc/{pid}/cgroup').read_text().strip().split('::', 1)[1]
+    boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    return {'pid': int(pid), 'starttime': raw[19], 'cgroup': group, 'boot_id': boot_id}
+
+
+def read_cgroup_limits(group_dir: Path, keys) -> dict[str, str]:
+    group_dir = Path(group_dir)
+    return {key: (group_dir / key).read_text().strip() for key in keys}
+
+
+def read_host_memory_psi() -> dict:
+    memory = {k: int(v.split()[0]) * 1024 for k, v in
+              (line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines())}
+    pressure = parse_pressure(Path('/proc/pressure/memory').read_text())
+    return {'at': time.time(), 'available': memory['MemAvailable'],
+            'swap_free': memory['SwapFree'], 'psi': pressure}

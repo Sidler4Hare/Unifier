@@ -19,10 +19,10 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 
-from multilinux.packages import HostObserver
-from multilinux.project import load_project
-from multilinux.runtime import PodmanRuntime
-from multilinux.service import EnvironmentService
+from unifier.packages import HostObserver
+from unifier.project import load_project
+from unifier.runtime import PodmanRuntime
+from unifier.service import EnvironmentService
 
 
 PACKAGES = ['gcc', 'pkg-config', 'libpipewire-0.3-dev', 'libdrm-dev',

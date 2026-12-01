@@ -25,11 +25,11 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'src'), str(ROOT)]
-from multilinux.on_demand import LaunchGroup, process_stamp, stop_bridge
-from multilinux.packages import HostObserver
-from multilinux.resources import ResourceProbe, host_snapshot
-from multilinux.runtime import PodmanRuntime
-from multilinux.service import EnvironmentService
+from unifier.on_demand import LaunchGroup, process_stamp, stop_bridge
+from unifier.packages import HostObserver
+from unifier.resources import ResourceProbe, host_snapshot
+from unifier.runtime import PodmanRuntime
+from unifier.service import EnvironmentService
 from tools.startup_observer import KWinStartupObserver
 
 TARGETS = ('debian13', 'fedora44', 'arch')

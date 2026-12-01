@@ -17,10 +17,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from multilinux.errors import MultilinuxError
-from multilinux.project import load_project
-from multilinux.runtime import PodmanRuntime, container_name
-from multilinux.service import EnvironmentService
+from unifier.errors import UnifierError as MultilinuxError
+from unifier.project import load_project
+from unifier.runtime import PodmanRuntime, container_name
+from unifier.service import EnvironmentService
 from unifier.compatibility import observe_host, relationship_plan
 
 

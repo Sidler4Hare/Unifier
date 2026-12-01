@@ -18,7 +18,11 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.reuse_guard_policy import GuardPolicy, ADMISSION_FULL, ADMISSION_SOME, ADMISSION_SECONDS
-from tools.test_runtime import cgroup_diagnostics, offline_environment, result_exit_code, short_temporary_directory
+from tools.test_runtime import (
+    atomic_write_json, cgroup_diagnostics, offline_environment, read_cgroup_limits,
+    read_host_memory_psi, read_proc_identity, result_exit_code, short_temporary_directory,
+    show_user_unit,
+)
 
 SPEC = C = OUT = None
 CG = Path('/sys/fs/cgroup')
@@ -34,10 +38,7 @@ HOST_FUSE_COMMAND = [
 
 
 def write(name, value):
-    path = OUT / name
-    temporary = path.with_suffix(path.suffix + '.tmp')
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2))
-    temporary.replace(path)
+    atomic_write_json(OUT / name, value, suffix='.tmp')
 
 
 def call(argv):
@@ -45,26 +46,26 @@ def call(argv):
 
 
 def fields(unit):
-    result = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'InvocationID',
-                '-p', 'ControlGroup', '-p', 'ActiveState', '-p', 'MainPID',
-                '-p', 'ExecMainCode', '-p', 'ExecMainStatus', '-p', 'Result', '-p', 'LoadState'],
-                capture_output=True, text=True, timeout=12)
-    if result.returncode and 'not found' not in result.stderr:
-        raise RuntimeError(result.stderr[:300])
-    return dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    return show_user_unit(
+        unit,
+        ('InvocationID', 'ControlGroup', 'ActiveState', 'MainPID',
+         'ExecMainCode', 'ExecMainStatus', 'Result', 'LoadState'),
+        timeout=12,
+        tail_stderr=False,
+    )
 
 
 def proc(pid):
-    raw = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-    group = Path(f'/proc/{pid}/cgroup').read_text().strip().split('::', 1)[1]
-    return {'pid': pid, 'starttime': raw[19], 'cgroup': group,
-            'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()}
+    identity = read_proc_identity(pid)
+    identity['pid'] = pid
+    return identity
 
 
 def limits(group):
-    root = CG / group.lstrip('/')
-    return {name: (root / name).read_text().strip() for name in
-            ('memory.max', 'memory.high', 'memory.swap.max', 'pids.max', 'cpu.max')}
+    return read_cgroup_limits(
+        CG / group.lstrip('/'),
+        ('memory.max', 'memory.high', 'memory.swap.max', 'pids.max', 'cpu.max'),
+    )
 
 
 def metrics(group):
@@ -88,15 +89,7 @@ def metrics(group):
 
 
 def host():
-    memory = {k: int(v.split()[0]) * 1024 for k, v in
-              (line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines())}
-    pressure = {}
-    for line in Path('/proc/pressure/memory').read_text().splitlines():
-        words = line.split()
-        pressure[words[0]] = dict((k, float(v)) for k, v in
-                                  (part.split('=') for part in words[1:]))
-    return {'at': time.time(), 'available': memory['MemAvailable'],
-            'swap_free': memory['SwapFree'], 'psi': pressure}
+    return read_host_memory_psi()
 
 
 def on_build_server():

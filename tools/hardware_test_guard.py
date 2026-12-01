@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -18,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'src'), str(ROOT)]
 
 from tools import reuse_test_guard as reuse
+from tools import hardware_amd_receipts
+from tools import hardware_probe_runners
 from tools import vulkan_probe
 from tools import v100_media_probe
 from tools import intel_media_guard
@@ -1670,9 +1673,8 @@ class HardwareAttempt:
             owned_directory(path, private=True)
             if next(path.iterdir(), None) is not None:
                 raise RuntimeError('V100 setup retry requires the original empty project directories')
-        from multilinux.service import EnvironmentService
         from unifier.service import EnvironmentService as OfficialService
-        if EnvironmentService is not OfficialService:
+        if importlib.import_module('multilinux.service').EnvironmentService is not OfficialService:
             raise RuntimeError('V100 source snapshot is still incomplete')
 
     def begin_create(self):
@@ -2860,360 +2862,62 @@ def intel_repair_environment():
     return {**native_env('debian13'), 'DPKG_DEB_THREADS_MAX': '1'}
 
 
+_SELF = sys.modules[__name__]
+
+
 def amd_offline_libraries():
-    parent = Path(AMD_DNF_RETRY_COMMAND[2]).parent
-    owned_directory(parent, private=True)
-    for name, digest in AMD_DNF_LIBRARIES.items():
-        if hashlib.sha256(bound_bytes(parent/name)).hexdigest() != digest:
-            raise RuntimeError('AMD isolated DNF controller dependency changed: '+name)
-    return runpy.run_path(str(parent/'fedora-cache-controller.py'))
+    return hardware_amd_receipts.amd_offline_libraries(_SELF)
 
 
 def verify_amd_host_prefetch_exit(directory, exit_code, current):
-    owned_directory(directory, private=True)
-    for name in ('abort.json', 'start-intent.json', 'live-binding.json'):
-        absent(directory/name)
-    spec = bound_read(directory/'spec.json')
-    command = bound_read(directory/'command-result.json')
-    receipt = bound_read(directory/'receipt.json')
-    cleanup = bound_read(directory/'cleanup.json')
-    if (validate_spec(spec) != FIXTURES['amd'] or spec.get('phase') != 'prepare'
-            or 'guest_profile' in spec or 'package_plan' in spec
-            or command.get('exit_code') != exit_code or receipt.get('reason') is not None
-            or receipt.get('command_result') != command or receipt.get('cleanup') != cleanup
-            or cleanup.get('status') != 'NO_START' or cleanup['worker_final'].get('MainPID') != '0'
-            or cleanup['worker_final'].get('ControlGroup') != ''
-            or bound_read(directory/'native-after.json') != current):
-        raise RuntimeError('AMD guarded host prefetch did not finish with the unchanged stopped fixture')
+    return hardware_amd_receipts.verify_amd_host_prefetch_exit(_SELF, directory, exit_code, current)
 
 
 def verify_amd_prefetch_continuation(report):
-    previous = {}
-    for name, digest in AMD_DNF_PREFETCH_PREVIOUS_HASHES.items():
-        raw = bound_bytes(AMD_DNF_PREFETCH_ORIGINAL/name)
-        if hashlib.sha256(raw).hexdigest() != digest:
-            raise RuntimeError('AMD prefetch interrupted receipt bytes changed: '+name)
-        previous[name] = json.loads(raw)
-    original = previous['result.json']
-    if (original.get('status') != 'BLOCKED' or original.get('formal_stop') != 'NO_START'
-            or original.get('error') != {'type': 'ValueError', 'detail': AMD_DNF_PREFETCH_TIMEOUT}
-            or report.get('valid_until_unix') != original.get('valid_until_unix')
-            or report.get('valid_until_unix') != AMD_DNF_PREFETCH_EXPIRY
-            or report.get('official') != original.get('official')
-            or report.get('metalink_receipt_sha256') != original.get('metalink_receipt_sha256')):
-        raise RuntimeError('AMD prefetch continuation does not preserve the stopped timeout and official cutoff')
-    continuation = report['continuation']
-    if ({key: value for key, value in continuation.items() if key != 'preserved_partial'} != {
-            'schema': 1, 'original_out': str(AMD_DNF_PREFETCH_ORIGINAL),
-            'original_sha256': AMD_DNF_PREFETCH_PREVIOUS_HASHES, 'original_verified_packages': 26,
-            'original_verified_bytes': 55473306,
-            'original_timed_out_transport': AMD_DNF_PREFETCH_TIMEOUT_TRANSFER,
-            'new_packages': 2, 'new_payload_bytes': 12497961, 'one_shot': True,
-    } or report.get('metalink_receipt') != str(AMD_DNF_METALINK)):
-        raise RuntimeError('AMD prefetch continuation is missing its exact source and one-shot receipts')
-    original_bytes = continuation_bytes = 0
-    for row in report['packages']:
-        transfer = row['transport']
-        pending = row['name'] in AMD_DNF_PREFETCH_REMAINING
-        expected_source = 'continuation' if pending else 'original-prefetch'
-        if transfer.get('source') != expected_source:
-            raise RuntimeError('AMD prefetch continuation changed the allowed remaining package set')
-        directory = AMD_DNF_PREFETCH.parent if pending else AMD_DNF_PREFETCH_ORIGINAL
-        verify_amd_prefetch_transfer(directory, row, transfer)
-        if pending:
-            continuation_bytes += row['download_bytes']
-        else:
-            original_bytes += row['download_bytes']
-    if original_bytes != 55473306 or continuation_bytes != 12497961:
-        raise RuntimeError('AMD original and continuation RPM byte totals differ')
-    timed_out = next(row for row in report['packages'] if row['name'] == 'python3-libs')
-    verify_amd_prefetch_transfer(AMD_DNF_PREFETCH_ORIGINAL, timed_out, AMD_DNF_PREFETCH_TIMEOUT_TRANSFER)
-    verify_amd_prefetch_residue(Path(timed_out['file']+'.partial'), continuation['preserved_partial'])
+    return hardware_amd_receipts.verify_amd_prefetch_continuation(_SELF, report)
 
 
 def verify_amd_prefetch_transfer(directory, row, transfer):
-    name = Path(row['location']).name
-    audit = directory/'transfers'/row['repository']
-    owned_directory(audit, private=True)
-    raw = {}
-    for suffix, key in (('.attempt.json', 'attempt_sha256'), ('.curl', 'curl_sha256')):
-        content = bound_bytes(audit/(name+suffix))
-        if hashlib.sha256(content).hexdigest() != transfer.get(key):
-            raise RuntimeError('AMD RPM transfer evidence changed: '+name)
-        raw[key] = content
-    attempt = json.loads(raw['attempt_sha256'])
-    curl, declared_length, encoding = raw['curl_sha256'].decode().splitlines()
-    curl = json.loads(curl)
-    expected_exit = 28 if transfer == AMD_DNF_PREFETCH_TIMEOUT_TRANSFER else 0
-    if (attempt.get('returncode') != expected_exit or curl.get('exitcode') != expected_exit
-            or attempt.get('error') is not None or curl.get('http_code') != 200
-            or curl.get('ssl_verify_result') != 0 or curl.get('num_redirects') != 0
-            or attempt.get('url') != row['url'] or curl.get('url') != row['url']
-            or curl.get('url_effective') != row['url'] or encoding not in {'', 'identity'}
-            or declared_length not in {'', str(row['download_bytes'])}
-            or attempt.get('payload_bytes') != transfer['size_download']
-            or curl.get('size_download') != transfer['size_download']
-            or curl.get('size_header') != transfer['size_header']
-            or attempt.get('completed_unix') != transfer['completed_unix']):
-        raise RuntimeError('AMD RPM pinned transport receipt differs: '+name)
+    return hardware_amd_receipts.verify_amd_prefetch_transfer(_SELF, directory, row, transfer)
 
 
 def verify_amd_prefetch_residue(source, residue):
-    directory = AMD_DNF_PREFETCH.parent/'residue'
-    owned_directory(directory, private=True)
-    destination = directory/source.name
-    identity = AMD_DNF_PREFETCH_PARTIAL_ID
-    digest = residue['sha256']
-    if (residue != {'source': str(source), 'destination': str(destination), 'bytes': identity[4],
-                    'device': identity[0], 'inode': identity[1], 'sha256': digest, 'same_inode': True,
-                    'source_unlinked_after_preservation': True}
-            or not re.fullmatch(r'[0-9a-f]{64}', digest)
-            or bound_read(directory/'migration-intent.json') != {
-                'source': str(source), 'destination': str(destination),
-                'identity': list(identity), 'sha256': digest}):
-        raise RuntimeError('AMD prefetch preserved timeout residue provenance differs')
-    absent(source)
-    fd = os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    with os.fdopen(fd, 'rb') as stream:
-        before = os.fstat(stream.fileno())
-        if ((before.st_dev, before.st_ino, before.st_mode, before.st_uid,
-             before.st_size, before.st_mtime_ns) != identity or before.st_nlink != 1):
-            raise RuntimeError('AMD prefetch timeout residue inode or size differs')
-        observed = hashlib.sha256()
-        remaining = identity[4]
-        while remaining:
-            block = stream.read(min(remaining, 256*1024))
-            if not block:
-                raise RuntimeError('AMD prefetch timeout residue became shorter')
-            observed.update(block)
-            remaining -= len(block)
-        after = os.fstat(stream.fileno())
-        if (stream.read(1) or observed.hexdigest() != digest or after.st_ctime_ns != before.st_ctime_ns
-                or after.st_mtime_ns != before.st_mtime_ns or after.st_size != before.st_size):
-            raise RuntimeError('AMD prefetch timeout residue changed during verification')
+    return hardware_amd_receipts.verify_amd_prefetch_residue(_SELF, source, residue)
 
 
 def validate_amd_package_receipts(query, query_digest, primary_raw, prefetch_raw, metalink_raw, now,
                                   *, historical_at=None):
-    primary_digest = hashlib.sha256(primary_raw).hexdigest()
-    prefetch_digest = hashlib.sha256(prefetch_raw).hexdigest()
-    metalink_digest = hashlib.sha256(metalink_raw).hexdigest()
-    primary, prefetch, link = map(json.loads, (primary_raw, prefetch_raw, metalink_raw))
-    stage_digest = query['stage_marker_sha256']
-    expiry = prefetch.get('valid_until_unix')
-    if type(expiry) not in {int, float}:
-        raise RuntimeError('AMD offline inputs have an invalid snapshot deadline')
-    if historical_at is None:
-        if not now+AMD_DNF_INSTALL_NATIVE_TIMEOUT+AMD_DNF_INSTALL_FINISH_RESERVE < expiry <= now+1800:
-            raise RuntimeError('AMD offline inputs are stale for installation')
-        authenticated_at = now
-    else:
-        if (type(historical_at) not in {int, float} or not historical_at <= now
-                or not historical_at < expiry <= historical_at+1800):
-            raise RuntimeError('AMD archived prefetch did not complete before its recorded deadline')
-        authenticated_at = historical_at
-    if (primary_digest != AMD_DNF_PRIMARY_SHA256 or query_digest != AMD_DNF_QUERY_SHA256
-            or primary.get('status') != 'VERIFIED'
-            or primary.get('scope') != 'archived-primary-package-checksums'
-            or primary.get('install_eligible') is not False
-            or primary.get('snapshot_policy') != 'archived-offline-query-only'
-            or primary.get('cid') != AMD_BOOTSTRAP_CID or primary.get('query_sha256') != query_digest
-            or primary.get('stage_marker_sha256') != stage_digest
-            or set(primary.get('primary', {})) != set(AMD_DNF_MIRRORS)
-            or prefetch.get('schema') != 1 or prefetch.get('status') != 'VERIFIED'
-            or prefetch.get('cid') != AMD_BOOTSTRAP_CID
-            or prefetch.get('environment_uuid') != AMD_DNF_BINDING['environment_uuid']
-            or type(prefetch.get('generation')) is not int or prefetch['generation'] != 1
-            or prefetch.get('scoped_for') != 'amd-fedora44-prefetch'
-            or prefetch.get('formal_stop') != 'NO_START'
-            or prefetch.get('payload_root') != str(AMD_DNF_PAYLOAD)
-            or prefetch.get('package_plan') != AMD_DNF_EXACT_PLAN
-            or prefetch.get('package_signatures') != 'pending-native-gpg-verification'
-            or prefetch.get('latest') is not False or prefetch.get('query_sha256') != query_digest
-            or prefetch.get('stage_marker_sha256') != stage_digest
-            or prefetch.get('primary_manifest_sha256') != primary_digest
-            or prefetch.get('metalink_receipt_sha256') != metalink_digest
-            or prefetch.get('official') != link.get('repos') or link.get('schema') != 1
-            or link.get('valid_until_unix') != prefetch.get('valid_until_unix')
-            or link.get('latest') is not False):
-        raise RuntimeError('AMD offline inputs are stale or unbound to the verified query')
-    closure = {row['nevra']: row for row in query['plan']['closure']}
-    checked = {row['nevra']: row for row in primary['packages']}
-    fetched = {row['nevra']: row for row in prefetch['packages']}
-    if (len(closure) != 28 or len(primary['packages']) != 28 or len(prefetch['packages']) != 28
-            or closure.keys() != checked.keys() or closure.keys() != fetched.keys()):
-        raise RuntimeError('AMD query, primary metadata and prefetch must cover the same 28 RPMs')
-    result = []
-    approved_paths = set()
-    for nevra, row in closure.items():
-        manifest = checked[nevra]
-        repo, relative = manifest['repository'], manifest['location']
-        if (repo not in AMD_DNF_MIRRORS
-                or not re.fullmatch(r'Packages/[A-Za-z0-9]/[A-Za-z0-9_.+~^%-]+[.]rpm', relative)
-                or not re.fullmatch(r'[0-9a-f]{64}', manifest['sha256'])
-                or row['location'] != manifest['dnf_location']
-                or any(row[key] != manifest[key]
-                       for key in ('name', 'repository', 'download_bytes', 'installed_bytes'))):
-            raise RuntimeError('AMD RPM metadata differs from the native cached solver')
-        path = AMD_DNF_PAYLOAD/repo/Path(relative).name
-        expected = {key: value for key, value in manifest.items() if key != 'dnf_location'}
-        expected.update(file=str(path), url=AMD_DNF_MIRRORS[repo]+relative)
-        observed = fetched[nevra]
-        transfer = observed.get('transport', {})
-        started = max(row['completed_unix'] for row in link['repos'].values())
-        if ({key: value for key, value in observed.items() if key != 'transport'} != expected
-                or transfer.get('size_download') != row['download_bytes']
-                or type(transfer.get('size_header')) is not int or not 0 < transfer['size_header'] <= 512*1024
-                or type(transfer.get('completed_unix')) is not int
-                or not started <= transfer['completed_unix'] <= authenticated_at or path in approved_paths):
-            raise RuntimeError('AMD prefetched RPM differs from authenticated primary metadata')
-        approved_paths.add(path)
-        result.append(expected)
-    return {'query_sha256': query_digest, 'stage_marker_sha256': stage_digest,
-            'primary_sha256': primary_digest, 'prefetch_sha256': prefetch_digest,
-            'metalink_sha256': metalink_digest, 'valid_until_unix': prefetch['valid_until_unix'],
-            'budget': prefetch['budget'],
-            'packages': result}
+    return hardware_amd_receipts.validate_amd_package_receipts(
+        _SELF, query, query_digest, primary_raw, prefetch_raw, metalink_raw, now,
+        historical_at=historical_at)
 
 
 def verify_amd_fresh_metalinks(receipt, proof, shared, now, *, source=AMD_DNF_METALINK.parent,
                                ttl=1800, allow_primary_updates=False):
-    library = amd_offline_libraries()['CACHE']
-    staged = shared/'fedora-raw-vetted-20261115a'
-    owned_directory(staged, private=True)
-    raw = bound_bytes(staged/'verified.json')
-    if hashlib.sha256(raw).hexdigest() != proof['stage_marker_sha256']:
-        raise RuntimeError('original authenticated RPM metadata staging marker changed')
-    marker = json.loads(raw)
-    repos = receipt['repos']
-    if (repos.keys() != library['REPOS'].keys() or receipt.get('source') != marker['source']
-            or receipt['valid_until_unix'] != min(row['completed_unix']+ttl
-                                                for row in repos.values())):
-        raise RuntimeError('AMD offline package Metalink receipt has the wrong repository set or deadline')
-    for repo, row in repos.items():
-        alias, key, historical_size, repomd_size, _ = library['REPOS'][repo]
-        live = bound_bytes(source/(repo+'.xml'))
-        for directory in (staged/key, staged/key/'repodata'):
-            owned_directory(directory, private=True)
-        historical = bound_bytes(staged/key/'metalink.xml')
-        repomd = bound_bytes(staged/key/'repodata/repomd.xml')
-        for rel, content, size in ((key+'/metalink.xml', historical, historical_size),
-                                  (key+'/repodata/repomd.xml', repomd, repomd_size)):
-            if marker['files'].get(rel) != {'size': size, 'sha256': hashlib.sha256(content).hexdigest()
-                                           } or len(content) != size:
-                raise RuntimeError('staged AMD repomd or historical Metalink changed: '+repo)
-        library['verify_receipt_row'](row, live, alias, now)
-        current_updates = allow_primary_updates and repo == 'updates' and row.get('source_kind') == 'primary'
-        alternate = library['verify_repo_snapshot'](repo, not current_updates, live, historical, repomd, row)
-        if current_updates:
-            node = library['metalink_repomd'](live)
-            approved = library['UPDATES_ALTERNATE']
-            if (library['metalink_timestamp'](node) != approved['timestamp']
-                    or library['metalink_hashes'](node) != {key: approved[key] for key in library['HASH_LENGTHS']}):
-                raise RuntimeError('AMD fresh updates primary does not match the exact pinned snapshot')
-        mirror = AMD_DNF_MIRRORS.get(repo)
-        if (row.get('repomd_sha256') != hashlib.sha256(repomd).hexdigest()
-                or row.get('repomd_size') != repomd_size
-                or row.get('mirror_base') != mirror or row.get('updates_alternate') != alternate
-                or row.get('source_kind') != ('alternate' if alternate else 'primary')):
-            raise RuntimeError('AMD official Metalink does not prove the pinned repomd: '+repo)
-        if mirror:
-            ns = library['METALINK_NS']
-            urls = library['one'](library['metalink_repomd'](live), ns+'resources').findall(ns+'url')
-            if sum(url.get('protocol') == 'https'
-                   and (url.text or '').strip() == mirror+'repodata/repomd.xml' for url in urls) != 1:
-                raise RuntimeError('AMD fixed HTTPS mirror absent from the fresh official Metalink: '+repo)
+    return hardware_amd_receipts.verify_amd_fresh_metalinks(
+        _SELF, receipt, proof, shared, now,
+        source=source, ttl=ttl, allow_primary_updates=allow_primary_updates)
 
 
 def validate_amd_refresh_receipt(report, metalink, metalink_raw, history, old_packages, cutoff, now):
-    bound_names = ('result.json', 'receipt.json', 'cleanup.json', 'command-result.json',
-                   'native-after.json', 'amd-offline-install-before.json')
-    retry = {'out': str(AMD_DNF_INSTALL_RETRY_FROM), 'status': 'FAIL', 'no_submission': True,
-             'sha256': {name: AMD_DNF_INSTALL_RETRY_FAILURE_HASHES[name] for name in bound_names}}
-    expiry = report.get('valid_until_unix')
-    repos = metalink['repos']
-    needed = AMD_DNF_INSTALL_NATIVE_TIMEOUT+AMD_DNF_INSTALL_FINISH_RESERVE
-    if (report.get('schema') != 1 or report.get('status') != 'VERIFIED'
-            or report.get('formal_stop') != 'NO_START' or report.get('cid') != AMD_BOOTSTRAP_CID
-            or report.get('latest') is not False or metalink.get('latest') is not False
-            or report.get('environment_uuid') != AMD_DNF_BINDING['environment_uuid']
-            or type(report.get('generation')) is not int or report['generation'] != 1
-            or report.get('prior_install_retry') != retry
-            or report.get('prefetch_result_sha256') != history['prefetch_sha256']
-            or report.get('historical_metalink_sha256') != history['metalink_sha256']
-            or report.get('query_sha256') != history['query_sha256']
-            or report.get('primary_manifest_sha256') != history['primary_sha256']
-            or report.get('stage_marker_sha256') != history['stage_marker_sha256']
-            or report.get('metalink_receipt_sha256') != hashlib.sha256(metalink_raw).hexdigest()
-            or report.get('official') != repos or report.get('package_plan') != AMD_DNF_EXACT_PLAN
-            or report.get('packages') != old_packages or report.get('rpm_download_bytes') != 0
-            or report.get('package_signatures') != 'pending-native-gpg-verification'
-            or metalink.get('schema') != 1 or metalink.get('valid_until_unix') != expiry
-            or type(expiry) is not int or not now+needed < expiry <= now+1200
-            or any(not cutoff < row['completed_unix'] <= now for row in repos.values())):
-        raise RuntimeError('AMD refresh lacks current independent official authority for the same payload')
-    budget, old = report['budget'], history['budget']
-    body = sum(row['size_download'] for row in repos.values())
-    headers = budget['metadata_refresh_response_header_bytes']
-    download = 1_966_080
-    write = download+2*MIB
-    retry_evidence = 2*MIB
-    if (budget['previous_reserved_download_bytes'] != old['reserved_download_bytes']
-            or budget['previous_reserved_write_bytes'] != old['reserved_write_bytes']
-            or budget['metadata_refresh_reserved_download_bytes'] != download
-            or budget['metadata_refresh_reserved_write_bytes'] != write
-            or budget['metadata_refresh_rpm_download_bytes'] != 0
-            or budget['prior_retry_evidence_reserved_write_bytes'] != retry_evidence
-            or budget['metadata_refresh_payload_bytes'] != body
-            or type(headers) is not int or not 0 < headers <= download-body
-            or budget['reserved_download_bytes'] != old['reserved_download_bytes']+download
-            or budget['reserved_write_bytes'] != old['reserved_write_bytes']+write+retry_evidence
-            or budget['future_native_payload_and_install_estimate']
-                != old['future_native_payload_and_install_estimate']+write+retry_evidence
-            or budget['measured_download_with_response_headers']
-                != old['measured_download_with_response_headers']+body+headers
-            or budget['prior_write_bytes'] != old['prior_write_bytes']
-            or budget['reserved_download_bytes'] > 200*MIB or budget['reserved_write_bytes'] > 1024*MIB):
-        raise RuntimeError('AMD refresh receipts do not account for the new official metadata traffic')
-    return expiry
+    return hardware_amd_receipts.validate_amd_refresh_receipt(
+        _SELF, report, metalink, metalink_raw, history, old_packages, cutoff, now)
 
 
 def amd_install_submission_time(attempt):
-    ready = bound_read(attempt.out/'ready.json')
-    before = bound_read(attempt.out/'amd-offline-install-before.json')
-    needed = AMD_DNF_INSTALL_NATIVE_TIMEOUT+AMD_DNF_INSTALL_FINISH_RESERVE
-    if (ready['phase_deadline']-time.monotonic() < needed
-            or before['valid_until_unix']-time.time() < needed):
-        raise RuntimeError('insufficient remaining AMD phase or snapshot time for formal installation')
-    attempt.check_acl_watch(needed+ACL_QUEUE_RESERVE)
+    return hardware_amd_receipts.amd_install_submission_time(_SELF, attempt)
 
 
 def amd_install_marker(profile):
-    return {
-        AMD_DNF_INSTALL_PROFILE: AMD_DNF_INSTALL_MARKER,
-        AMD_DNF_INSTALL_RETRY_PROFILE: AMD_DNF_INSTALL_RETRY_MARKER,
-        AMD_DNF_INSTALL_REFRESH_PROFILE: AMD_DNF_INSTALL_REFRESH_MARKER,
-    }[profile]
+    return hardware_amd_receipts.amd_install_marker(_SELF, profile)
 
 
 def amd_install_controller(profile):
-    return {
-        AMD_DNF_INSTALL_PROFILE: (AMD_DNF_INSTALL_COMMAND, AMD_DNF_INSTALL_CONTROLLER_SHA256),
-        AMD_DNF_INSTALL_RETRY_PROFILE: (AMD_DNF_INSTALL_RETRY_COMMAND, AMD_DNF_INSTALL_RETRY_CONTROLLER_SHA256),
-        AMD_DNF_INSTALL_REFRESH_PROFILE: (AMD_DNF_INSTALL_REFRESH_COMMAND, AMD_DNF_INSTALL_REFRESH_CONTROLLER_SHA256),
-    }[profile]
+    return hardware_amd_receipts.amd_install_controller(_SELF, profile)
 
 
 def validate_amd_dnf_option_failure(transaction):
-    steps = transaction['native']
-    expected_error = ('setopt: "package_gpgcheck=1": Option "package_gpgcheck" not found. '
-                      'Add "--help" for more information about the arguments.')
-    if (transaction['id'] != AMD_DNF_INSTALL_TRANSACTION or transaction['operation'] != 'install'
-            or transaction['phase'] != 'failed' or transaction['failure_phase'] != 'native-command'
-            or transaction['inventory_status'] != 'verified' or transaction['recovery_required'] is not False
-            or len(steps) != 1 or steps[0]['state'] != 'finished' or steps[0]['exit_code'] != 2
-            or steps[0]['stdout_tail'] != '' or steps[0]['stderr_tail'].splitlines()[-1:] != [expected_error]):
-        raise RuntimeError('AMD retry is scoped to the exact unsupported DNF gpgcheck option')
+    return hardware_amd_receipts.validate_amd_dnf_option_failure(_SELF, transaction)
 
 
 def intel_reconciliation_sources(previous):
@@ -3296,180 +3000,19 @@ def make_service(spec):
 
 
 def cuda_probe_argv(attempt):
-    cuda = attempt.fixture.cuda
-    probe, cubin = V100_PROBE, V100_CUBIN
-    if 'tensor_sha256' in attempt.spec:
-        probe, cubin = (attempt.tensor_guest_path()+'/'+name for name in V100_TENSOR_FILES)
-    return [probe, cuda.uuid, cuda.pci, f'nvidia{cuda.minor}', cubin]
+    return hardware_probe_runners.cuda_probe_argv(_SELF, attempt)
 
 
 def run_cuda_probe(attempt):
-    verify_hardware_permission(attempt)
-    attempt.require_clean_packages()
-    fixture = attempt.fixture
-    config = attempt.active_config()
-    service = attempt.service()
-    binding = {'environment_id': fixture.env_id, 'environment_uuid': config['environment_uuid'],
-               'generation': config['generation'], 'container_id': config['cid']}
-    report = {'cid': config['cid'], 'expected': fixture.cuda.identity(), 'status': 'INVALID'}
-    tensor = 'tensor_sha256' in attempt.spec
-    started = copied = False
-
-    def guest(argv):
-        return service.runtime.exec(config['cid'], argv, project=str(fixture.root), env_id=fixture.env_id,
-                                    workdir=None, env={}, capture=True, timeout=10)
-
-    try:
-        service.start(fixture.env_id, expected_binding=binding)
-        started = True
-        argv = cuda_probe_argv(attempt)
-        if tensor:
-            scratch = attempt.tensor_guest_path()
-            absent = guest(['/bin/sh', '-c', 'test ! -e "$1" && test ! -L "$1"', 'probe', scratch])
-            if absent.returncode:
-                raise RuntimeError('Tensor Core guest probe path is occupied')
-            source = attempt.cuda_payload('tensor')
-            verify_hardware_permission(attempt)
-            copied = True
-            service.runtime._check_copy(source, config['cid'], scratch)
-            digests = attempt.spec['tensor_sha256']
-            check = guest(['/usr/bin/sha256sum', '--', argv[0], argv[-1]])
-            if (check.returncode or check.stdout.splitlines() != [
-                    digests[name]+'  '+scratch+'/'+name for name in V100_TENSOR_FILES]):
-                raise RuntimeError('Tensor Core guest probe digest mismatch')
-            report['tensor_probe_sha256'] = digests
-        result = guest(argv)
-        report.update({'exit_code': result.returncode, 'stdout': result.stdout, 'stderr': result.stderr})
-        if result.returncode:
-            report['status'] = 'FAIL'
-            return 1
-        value = json.loads(result.stdout)
-        count = 256 if tensor else 16
-        expected = {'uuid': fixture.cuda.uuid, 'sm': 70, 'devices': 1,
-                    'libcuda': '/run/unifier-cuda/libcuda.so.1', 'device_bytes': 40*count,
-                    'integer': count, 'fp32': count, 'fp64': count, 'fp16_input_fp32_matrix': count,
-                    'context_destroyed': True}
-        if (any(value.get(key) != item for key, item in expected.items())
-                or value.get('pci', '').lower() != fixture.cuda.pci
-                or type(value.get('driver_api')) is not int or value['driver_api'] < 12090):
-            raise RuntimeError('CUDA output differs from the pinned oracle')
-        report['probe'] = value
-        report['status'] = 'PASS'
-        return 0
-    except Exception as exc:
-        report['error'] = str(exc)
-        raise
-    finally:
-        try:
-            try:
-                if copied and guest(['/usr/bin/rm', '-rf', '--', scratch]).returncode:
-                    raise RuntimeError('Tensor Core guest probe cleanup failed')
-            finally:
-                if started:
-                    service.stop(fixture.env_id)
-                    report['formal_stop'] = 'STOPPED'
-        except Exception as exc:
-            report.update(status='INVALID', cleanup_error=str(exc))
-            raise
-        finally:
-            reuse.put(attempt.out/'result.json', report)
+    return hardware_probe_runners.run_cuda_probe(_SELF, attempt)
 
 
 def run_egl_probe(attempt):
-    verify_hardware_permission(attempt)
-    attempt.require_clean_packages()
-    fixture, config = attempt.fixture, attempt.active_config()
-    service = attempt.service()
-    binding = {'environment_id': fixture.env_id, 'environment_uuid': config['environment_uuid'],
-               'generation': config['generation'], 'container_id': config['cid']}
-    report = {'cid': config['cid'], 'probe_sha256': EGL_PROBE_SHA256, 'status': 'INVALID'}
-    started = False
-    _remember_drm_probe_device(attempt, 'egl')
-    try:
-        service.start(fixture.env_id, expected_binding=binding)
-        started = True
-        native = service.runtime.exec(
-            config['cid'], attempt.egl_argv(), project=str(fixture.root), env_id=fixture.env_id,
-            workdir=None, env=attempt.egl_environment(), capture=True, timeout=8)
-        (attempt.out/'egl.stdout').write_text(native.stdout)
-        (attempt.out/'egl.stderr').write_text(native.stderr)
-        report['exit_code'] = native.returncode
-        probe = json.loads(native.stdout)
-        codes = {'PASS': 0, 'FAIL': 1, 'BLOCKED': 2, 'INVALID': 3, 'UNKNOWN': 4}
-        if codes.get(probe['status']) != native.returncode:
-            raise RuntimeError('EGL verdict and process exit disagree')
-        report.update(status=probe['status'], probe=probe)
-        return native.returncode
-    except Exception as exc:
-        report.update(status='INVALID', error=str(exc))
-        raise
-    finally:
-        try:
-            if started:
-                service.stop(fixture.env_id)
-                report['formal_stop'] = 'STOPPED'
-        except Exception as exc:
-            report.update(status='INVALID', cleanup_error=str(exc))
-            raise
-        finally:
-            reuse.put(attempt.out/'result.json', report)
+    return hardware_probe_runners.run_egl_probe(_SELF, attempt)
 
 
 def run_vulkan_probe(attempt):
-    verify_hardware_permission(attempt)
-    attempt.require_clean_packages()
-    fixture = attempt.fixture
-    config = attempt.active_config()
-    source = attempt.vulkan_binary()
-    _remember_drm_probe_device(attempt, 'vulkan')
-    service = attempt.service()
-    binding = {'environment_id': fixture.env_id, 'environment_uuid': config['environment_uuid'],
-               'generation': config['generation'], 'container_id': config['cid']}
-    report = {'cid': config['cid'], 'probe_sha256': attempt.spec['probe_sha256'], 'status': 'INVALID'}
-    guest_path = attempt.vulkan_guest_path()
-    started = copied = False
-
-    def guest(argv, env):
-        return service.runtime.exec(config['cid'], argv, project=str(fixture.root), env_id=fixture.env_id,
-                                    workdir=None, env=env, capture=True, timeout=10)
-
-    try:
-        service.start(fixture.env_id, expected_binding=binding)
-        started = True
-        if guest(attempt.vulkan_empty_path_command(), {}).returncode != 0:
-            raise RuntimeError('Vulkan probe scratch file is not new')
-        service.runtime.copy_in(config['cid'], str(source), guest_path,
-                                project=str(fixture.root), env_id=fixture.env_id)
-        copied = True
-        result = guest([guest_path], attempt.vulkan_environment())
-        report.update(exit_code=result.returncode, icd_manifest=vulkan_probe.ICD)
-        (attempt.out/'vulkan.stdout').write_text(result.stdout)
-        (attempt.out/'vulkan.stderr').write_text(result.stderr)
-        if result.returncode:
-            report['status'] = 'FAIL'
-            return 1
-        report['probe'] = vulkan_probe.check_readback(result.stdout)
-        report['status'] = 'PASS'
-        return 0
-    except Exception as exc:
-        report['error'] = str(exc)
-        raise
-    finally:
-        try:
-            try:
-                if copied:
-                    if guest(['/usr/bin/rm', '--', guest_path], {}).returncode != 0:
-                        raise RuntimeError('Vulkan probe scratch removal failed')
-                    report['probe_removed'] = True
-            finally:
-                if started:
-                    service.stop(fixture.env_id)
-                    report['formal_stop'] = 'STOPPED'
-        except Exception as exc:
-            report.update(status='INVALID', cleanup_error=str(exc))
-            raise
-        finally:
-            reuse.put(attempt.out/'result.json', report)
+    return hardware_probe_runners.run_vulkan_probe(_SELF, attempt)
 
 
 def escaped_argument(value):
@@ -3481,245 +3024,48 @@ def escaped_argument(value):
 
 
 def _stopped_probe_cleanup(row, cid):
-    state = row['state']
-    worker = row['worker_final']
-    return (row['cid'] == cid and row['status'] == 'STOPPED'
-            and state['Running'] is False and type(state['Pid']) is int and state['Pid'] == 0
-            and worker['MainPID'] == '0' and not worker['ControlGroup'])
+    return hardware_probe_runners._stopped_probe_cleanup(row, cid)
 
 
 def _completed_probe(attempt):
     """Return the registered binding and native result after guard cleanup."""
-    out = attempt.out
-    if os.path.lexists(out/'abort.json'):
-        return None
-    config = attempt.active_config()
-    cid = config['cid']
-    record = bound_read(attempt.record_path)
-    if validate_record(attempt.fixture, cid, record) != {
-            key: config[key] for key in ('cid', 'environment_uuid', 'generation')}:
-        return None
-    binding = binding_for(record)
-    live = bound_read(out/'live-binding.json')
-    ready = bound_read(out/'ready.json')
-    start = bound_read(out/'start-intent.json')
-    receipt = bound_read(out/'receipt.json')
-    rescue = bound_read(out/'rescue.json')
-    report = bound_read(out/'result.json')
-    boot_id = validate_uuid(live['init']['boot_id'], 'probe boot ID')
-    if (live['cid'] != cid or live['coverage_verified'] is not True
-            or start['cid'] != cid or start['before']['Running'] is not False
-            or ready['cid'] not in (None, cid) or ready['monitor'] != receipt['monitor']
-            or ready['monitor']['boot_id'] != boot_id
-            or receipt['reason'] is not None or type(receipt['command_result']['exit_code']) is not int
-            or receipt['command_result']['exit_code'] != 0
-            or not _stopped_probe_cleanup(receipt['cleanup'], cid)
-            or not _stopped_probe_cleanup(rescue, cid)
-            or report['cid'] != cid or report['status'] != 'PASS'
-            or report['formal_stop'] != 'STOPPED' or type(report['exit_code']) is not int
-            or report['exit_code'] != 0):
-        return None
-    proof = {
-        'schema_version': HARDWARE_REPORT_SCHEMA_VERSION,
-        'environment_binding': binding, 'target': record['target'], 'boot_id': boot_id,
-        'source': 'result.json', 'capability_state': 'available', 'result': 'PASS',
-        'cleanup_state': 'verified', 'software_fallback': False,
-    }
-    return proof, report
+    return hardware_probe_runners._completed_probe(_SELF, attempt)
 
 
 def _completed_cuda_device(attempt):
-    gpu_after = bound_read(attempt.out/'gpu-after.json')
-    device = attempt.fixture.cuda.identity()
-    if (gpu_after['uuid'] != device['uuid']
-            or not isinstance(gpu_after['pci'], str)
-            or gpu_after['pci'].lower() not in (device['pci'], '0000'+device['pci'])
-            or gpu_after['compute_pids'] != []):
-        return None
-    return device, gpu_after
+    return hardware_probe_runners._completed_cuda_device(_SELF, attempt)
 
 
 def cuda_observation(attempt):
     """Normalize a completed CUDA calculation using existing guarded receipts."""
-    completed = _completed_probe(attempt)
-    if completed is None or (gpu := _completed_cuda_device(attempt)) is None:
-        return None
-    proof, report = completed
-    device, _telemetry = gpu
-    if report['expected'] != device:
-        return None
-    probe = report['probe']
-    tensor = 'tensor_sha256' in attempt.spec
-    if tensor and report.get('tensor_probe_sha256') != attempt.spec['tensor_sha256']:
-        return None
-    if (probe['uuid'] != device['uuid'] or not isinstance(probe['pci'], str)
-            or probe['pci'].lower() != device['pci']
-            or type(probe['devices']) is not int or probe['devices'] != 1 or probe['sm'] != 70
-            or probe['libcuda'] != '/run/unifier-cuda/libcuda.so.1'
-            or type(probe['driver_api']) is not int or probe['driver_api'] < 12090
-            or probe['context_destroyed'] is not True):
-        return None
-    return {
-        **proof,
-        'kind': 'cuda', 'selector': device['uuid'], 'device_identity': device,
-        'backend': 'cuda-driver-api', 'backend_version': str(probe['driver_api']),
-        'capability': 'cuda-sm70-tensor-known-answer' if tensor else 'cuda-sm70-known-answer',
-    }
+    return hardware_probe_runners.cuda_observation(_SELF, attempt)
 
 
 def cuda_media_observation(attempt):
-    completed = _completed_probe(attempt)
-    if completed is None or (gpu := _completed_cuda_device(attempt)) is None:
-        return None
-    proof, report = completed
-    device, telemetry = gpu
-    manifest = attempt.spec['video_sha256']
-    if (report['gpu'] != device or report['probe_removed'] is not True
-            or report['probe_sha256'] != manifest):
-        return None
-    version = telemetry['driver_version']
-    during = bound_read(attempt.out/'gpu-admission.json')
-    if (not isinstance(version, str) or not re.fullmatch(r'[0-9]+(?:\.[0-9]+)+', version)
-            or any(during[key] != telemetry[key] for key in ('uuid', 'pci', 'driver_version'))):
-        return None
-    runtime = report['media_runtime']
-    scratch = '/var/tmp/'+attempt.spec['unit']+'-video'
-    if (runtime['schema_version'] != 1 or runtime['ffmpeg']['path'] != scratch+'/ffmpeg'
-            or runtime['ffmpeg']['sha256'] != manifest['ffmpeg']
-            or runtime['cuda_driver'] != {'host_library': device['library'],
-                                           'guest_library': v100_media_probe.CUDA_LIBRARY,
-                                           'origin': 'pinned-host-mount', 'load_evidence': 'ld-debug-init'}):
-        return None
-    for codec, library in (('NVDEC', 'libnvcuvid.so.1'), ('NVENC', 'libnvidia-encode.so.1')):
-        backend = runtime['backends'][codec]
-        if (backend['guest_library'] != scratch+'/'+library or backend['sha256'] != manifest[library]
-                or backend['load_evidence'] != 'ld-debug-init' or backend['origin'] != 'verified-guest-copy'):
-            return None
-    cases = report['cases']
-    count = v100_media_probe.FRAMES
-    scores = cases['NVENC']['psnr_db']
-    if (any(type(cases[name]['exit']) is not int or cases[name]['exit'] != 0
-            for name in ('NVDEC', 'NVENC', 'software-readback'))
-            or cases['NVDEC']['frames'] != count or cases['NVDEC']['exact'] is not True
-            or cases['NVENC']['frames'] != count or len(scores) != count
-            or any(score is not None and (type(score) not in (int, float) or not math.isfinite(score) or score < 30)
-                   for score in scores)):
-        return None
-    return {
-        **proof, 'kind': 'cuda', 'selector': device['uuid'], 'device_identity': device,
-        'backend': 'nvidia-video-codecs', 'backend_version': version,
-        'capability': 'h264-nvdec-nvenc-known-answers', 'media_runtime': runtime,
-        'oracle': {'decode_exact_frames': count, 'encode_readback_psnr_db': scores},
-    }
+    return hardware_probe_runners.cuda_media_observation(_SELF, attempt)
 
 
 def _drm_probe_device(attempt):
     """Corroborate the guarded node with its actual physical sysfs path."""
-    native = observe_device(attempt.fixture)
-    node = resolve_render_node(NODE)
-    if (node.device, node.inode, node.rdev) != (native['dev'], native['inode'], native['rdev']):
-        raise RuntimeError('DRM node changed while recording hardware evidence')
-    physical = render_node_identity(node)
-    if (Path(physical['sysfs_device']).name != native['pci']
-            or physical.get('vendor') != '0x'+native['vendor']
-            or physical.get('device') != '0x'+native['device']):
-        raise RuntimeError('DRM physical identity differs from the guard observation')
-    return {'native': native, 'physical': physical}
+    return hardware_probe_runners._drm_probe_device(_SELF, attempt)
 
 
 def _remember_drm_probe_device(attempt, backend):
-    try:
-        reuse.put(attempt.out/f'{backend}-device-before.json', _drm_probe_device(attempt))
-    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
-        # Missing optional identity corroboration only suppresses the sidecar.
-        pass
+    return hardware_probe_runners._remember_drm_probe_device(_SELF, attempt, backend)
 
 
 def _completed_drm_device(attempt, backend):
-    out = attempt.out
-    before = bound_read(out/f'{backend}-device-before.json')
-    after = _drm_probe_device(attempt)
-    native = after['native']
-    guest = bound_read(out/'guest-device.json')
-    if (before != after or native != bound_read(out/'device-before.json')
-            or guest != {'mapping': ['0', str(attempt.fixture.uid), '1'], 'rdev': native['rdev']}):
-        return None
-    return after
+    return hardware_probe_runners._completed_drm_device(_SELF, attempt, backend)
 
 
 def egl_observation(attempt):
     """Normalize the fixed GBM/EGL render and its full-frame readback."""
-    completed = _completed_probe(attempt)
-    if completed is None:
-        return None
-    proof, report = completed
-    out = attempt.out
-    if (report['probe_sha256'] != EGL_PROBE_SHA256
-            or bound_read(out/'egl-probe-intent.json') !=
-            {'cid': proof['environment_binding']['container_id'], 'probe_sha256': EGL_PROBE_SHA256}):
-        return None
-    after = _completed_drm_device(attempt, 'egl')
-    if after is None:
-        return None
-    native, physical = after['native'], after['physical']
-    probe = json.loads(bound_bytes(out/'egl.stdout'))
-    if (probe != report['probe'] or probe.get('cleanup_errors')
-            or (probe['mode'], probe['status'], probe['reason'], probe['requested_pci']) !=
-            ('render', 'PASS', 'verified', native['pci'])):
-        return None
-    device, backend = probe['device'], probe['backend']
-    renderer = backend['gl_renderer'].lower()
-    software = ('llvmpipe', 'softpipe', 'swrast', 'software', 'swiftshader', 'lavapipe')
-    if (device != {'node': native['path'], 'pci': native['pci'], 'vendor': native['vendor'],
-                   'device': native['device'], 'major': physical['major'], 'minor': physical['minor'],
-                   'kernel_driver': native['driver'], 'open_mode': 'rw', 'euid': 0}
-            or backend['platform'] != 'gbm' or backend['gbm_fd_matches'] is not True
-            or backend['surfaceless'] is not True or backend['egl_render_node'] != native['path']
-            or backend['mesa_driver'] != 'iris' or 'Mesa' not in backend['egl_vendor']
-            or 'intel' not in renderer or any(marker in renderer for marker in software)
-            or not backend['gl_version'].startswith('OpenGL ES ') or backend['egl_version'] != '1.5'
-            or probe['frame'] != {'width': 256, 'height': 256, 'rgba8_bytes': 262144,
-                                 'clear_count': 2, 'sha256': EGL_FRAME_SHA256}):
-        return None
-    reuse.put(out/'egl-device-after.json', after)
-    return {
-        **proof,
-        'kind': 'render-node', 'selector': native['path'], 'device_identity': physical,
-        'backend': 'egl-iris', 'backend_version': backend['gl_version'],
-        'api_version': backend['egl_version'], 'renderer': backend['gl_renderer'],
-        'capability': 'egl-offscreen-rgba8-known-answer', 'probe_sha256': EGL_PROBE_SHA256,
-        'oracle': {'image_sha256': probe['frame']['sha256']},
-    }
+    return hardware_probe_runners.egl_observation(_SELF, attempt)
 
 
 def vulkan_observation(attempt):
     """Validate native graphics and compute results on the admitted Intel device."""
-    completed = _completed_probe(attempt)
-    if completed is None:
-        return None
-    proof, report = completed
-    out = attempt.out
-    if (report['probe_removed'] is not True or report['probe_sha256'] != attempt.spec['probe_sha256']
-            or report['icd_manifest'] != vulkan_probe.ICD):
-        return None
-    after = _completed_drm_device(attempt, 'vulkan')
-    if after is None:
-        return None
-    native, physical = after['native'], after['physical']
-    probe = vulkan_probe.check_readback(bound_bytes(out/'vulkan.stdout').decode('utf-8'))
-    if (probe != report['probe'] or probe['pci'] != native['pci']
-            or probe['vendor'] != native['vendor'] or probe['device'] != native['device']
-            or probe['render'] != f"{physical['major']}:{physical['minor']}"):
-        return None
-    reuse.put(out/'vulkan-device-after.json', after)
-    return {
-        **proof,
-        'kind': 'render-node', 'selector': native['path'], 'device_identity': physical,
-        'backend': 'vulkan-anv', 'backend_version': probe['driver_info'],
-        'capability': 'vulkan-graphics-compute-known-answers',
-        'api_version': probe['api'], 'probe_sha256': report['probe_sha256'],
-        'oracle': {'image_sha256': probe['image']['sha256'], 'compute_sha256': probe['compute']['sha256']},
-    }
+    return hardware_probe_runners.vulkan_observation(_SELF, attempt)
 
 
 def run(attempt):

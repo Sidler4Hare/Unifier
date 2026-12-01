@@ -15,6 +15,7 @@ from tools.repo_contract import (
     verify_entrypoints,
     verify_import_directions,
     verify_private_access_ratchet,
+    verify_tool_imports,
 )
 from tools.run_archived_probe import archived_script, replay
 
@@ -90,6 +91,25 @@ class RepositoryContractTests(unittest.TestCase):
             "def too_wide(a, b, c, d, e, f, g, h, i, j):\n    return a\n")
         with self.assertRaisesRegex(ValueError, r"new complexity hotspot unifier\.sample:too_wide.*args=10"):
             verify_complexity_ratchet(trees, self.contract)
+
+    def test_tool_imports_rejects_multilinux_imports_and_allows_unifier_and_strings(self):
+        tools_dir = self.root / "tools"
+        tools_dir.mkdir(exist_ok=True)
+        (tools_dir / "clean.py").write_text(
+            "from unifier.service import EnvironmentService\n"
+            "LABEL = 'multilinux.project'\n",
+            encoding="utf-8",
+        )
+        verify_tool_imports(self.root)
+        (tools_dir / "bad.py").write_text(
+            "from multilinux.service import EnvironmentService\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(SystemExit, r"tools/bad\.py:1: forbidden import from multilinux\.service"):
+            verify_tool_imports(self.root)
+        (tools_dir / "bad.py").write_text("import multilinux\n", encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, r"tools/bad\.py:1: forbidden import multilinux"):
+            verify_tool_imports(self.root)
 
 
 class ArchivedReplayTests(unittest.TestCase):

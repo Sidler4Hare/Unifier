@@ -23,7 +23,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'src'), str(ROOT)]
 from tools.reuse_guard_policy import (GuardPolicy, approved_mounts, same_execution,
                                      ADMISSION_FULL, ADMISSION_SOME, ADMISSION_SECONDS)
-from tools.test_runtime import SESSION_VARIABLES, cgroup_diagnostics, result_exit_code, short_temporary_directory
+from tools.test_runtime import (
+    SESSION_VARIABLES, atomic_write_json, cgroup_diagnostics, read_cgroup_limits,
+    read_proc_identity, result_exit_code, short_temporary_directory, show_user_unit,
+)
 
 MIB = 1024**2
 CG = Path('/sys/fs/cgroup')
@@ -98,10 +101,7 @@ def task_budget(config):
 
 
 def put(path, value):
-    path = Path(path)
-    temporary = path.with_suffix(path.suffix + '.tmp-' + str(os.getpid()))
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2))
-    os.replace(temporary, path)
+    atomic_write_json(Path(path), value, suffix='.tmp-' + str(os.getpid()))
 
 
 def get(path):
@@ -116,20 +116,17 @@ def call(argv, timeout=15):
 
 
 def unit(name, *, timeout=5):
-    result = subprocess.run(['systemctl', '--user', 'show', name, '-p', 'Id',
-        '-p', 'MainPID', '-p', 'InvocationID', '-p', 'ControlGroup', '-p', 'ActiveState',
-        '-p', 'MemoryMax', '-p', 'MemorySwapMax', '-p', 'TasksMax',
-        '-p', 'CPUQuotaPerSecUSec'], capture_output=True, text=True, timeout=timeout)
-    if result.returncode and 'not found' not in result.stderr:
-        raise RuntimeError(result.stderr[-300:])
-    return dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    return show_user_unit(
+        name,
+        ('Id', 'MainPID', 'InvocationID', 'ControlGroup', 'ActiveState',
+         'MemoryMax', 'MemorySwapMax', 'TasksMax', 'CPUQuotaPerSecUSec'),
+        timeout=timeout,
+        tail_stderr=True,
+    )
 
 
 def process(pid):
-    raw = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-    return {'pid': int(pid), 'starttime': raw[19],
-            'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
-            'cgroup': Path(f'/proc/{pid}/cgroup').read_text().strip().split('::', 1)[1]}
+    return read_proc_identity(pid)
 
 
 def under(child, parent):
@@ -137,8 +134,10 @@ def under(child, parent):
 
 
 def limits(group):
-    return {key: (cgroup_dir(group) / key).read_text().strip() for key in
-            ('memory.max', 'memory.swap.max', 'pids.max', 'cpu.max')}
+    return read_cgroup_limits(
+        cgroup_dir(group),
+        ('memory.max', 'memory.swap.max', 'pids.max', 'cpu.max'),
+    )
 
 
 def cgroup_dir(group):

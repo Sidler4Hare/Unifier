@@ -27,10 +27,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from multilinux.project import load_project
-from multilinux.resources import ResourceProbe, host_snapshot, summarize
-from multilinux.runtime import PodmanRuntime, container_name, project_label
-from multilinux.service import EnvironmentService, now
+from unifier.project import load_project
+from unifier.resources import ResourceProbe, host_snapshot, summarize
+from unifier.runtime import PodmanRuntime, container_name, project_label
+from unifier.service import EnvironmentService, now
 
 
 TARGETS = ("debian13", "fedora44", "arch")

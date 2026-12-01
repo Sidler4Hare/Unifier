@@ -186,3 +186,24 @@ def verify_complexity_ratchet(trees, contract):
         raise ValueError("\n".join(violations))
     print(f"PASS complexity ratchet: {len(hotspots)} tracked hotspots within baseline",
           flush=True)
+
+
+def verify_tool_imports(root):
+    tools_dir = root / "tools"
+    paths = sorted(tools_dir.glob("*.py")) if tools_dir.is_dir() else []
+    violations = []
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        relative = path.relative_to(root)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] == "multilinux":
+                        violations.append(f"{relative}:{node.lineno}: forbidden import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and not node.level:
+                module = node.module or ""
+                if module.split(".")[0] == "multilinux":
+                    violations.append(f"{relative}:{node.lineno}: forbidden import from {module}")
+    if violations:
+        raise SystemExit("\n".join(violations))
+    print(f"PASS tool imports: {len(paths)} files", flush=True)

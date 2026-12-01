@@ -22,6 +22,7 @@ from tools.repo_contract import (
     verify_entrypoints,
     verify_import_directions,
     verify_private_access_ratchet,
+    verify_tool_imports,
 )
 from tools.test_runtime import offline_environment, short_temporary_directory
 
@@ -71,6 +72,7 @@ def check(root: Path, *, quick: bool) -> None:
         print(f"PASS Python syntax: {len(sources)} files", flush=True)
         contract = load_contract(root)
         verify_entrypoints(root, contract)
+        verify_tool_imports(root)
         verify_import_directions(trees, contract)
         verify_private_access_ratchet(trees, contract)
         verify_complexity_ratchet(trees, contract)
