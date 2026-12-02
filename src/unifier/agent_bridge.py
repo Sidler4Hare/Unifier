@@ -62,6 +62,7 @@ ledger records recursively.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import hmac
 import json
@@ -104,6 +105,7 @@ from unifier.errors import UnifierError
 from unifier.identity import binding_for, validate_binding
 from unifier.process_identity import process_stamp
 from unifier.project_sessions import ProjectSessions
+from unifier.schema import bind_options
 
 
 DEFAULT_HANDSHAKE_TIMEOUT = 5.0
@@ -280,27 +282,34 @@ def host_info(clock=time.time) -> dict:
 # ---------------------------------------------------------------------------
 # the bridge
 # ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class BridgeOptions:
+    clock: object = time.time
+    ledger: RequestLedger | None = None
+    handshake_timeout: float = DEFAULT_HANDSHAKE_TIMEOUT
+    write_timeout: float = DEFAULT_WRITE_TIMEOUT
+    accept_poll: float = DEFAULT_ACCEPT_POLL
+    run_grace_seconds: float = DEFAULT_RUN_GRACE_SECONDS
+    host_info_source: object = host_info
+
+
 class AgentBridge:
     """One broker per origin project session, per host-issued policy."""
 
     def __init__(self, policy: BridgePolicy, sessions: ProjectSessions, *,
-                 clock=time.time, ledger: RequestLedger | None = None,
-                 handshake_timeout: float = DEFAULT_HANDSHAKE_TIMEOUT,
-                 write_timeout: float = DEFAULT_WRITE_TIMEOUT,
-                 accept_poll: float = DEFAULT_ACCEPT_POLL,
-                 run_grace_seconds: float = DEFAULT_RUN_GRACE_SECONDS,
-                 host_info_source=host_info):
+                 options: BridgeOptions | None = None, **kwargs):
+        opts = bind_options(BridgeOptions, "AgentBridge", options, kwargs)
         self.policy = policy
         self.sessions = sessions
         self.service = sessions.service
-        self.clock = clock
-        self.ledger = ledger or RequestLedger(
-            policy.state_root or sessions.root, clock=clock)
-        self.handshake_timeout = handshake_timeout
-        self.write_timeout = write_timeout
-        self.accept_poll = accept_poll
-        self.run_grace_seconds = run_grace_seconds
-        self.host_info_source = host_info_source
+        self.clock = opts.clock
+        self.ledger = opts.ledger or RequestLedger(
+            policy.state_root or sessions.root, clock=opts.clock)
+        self.handshake_timeout = opts.handshake_timeout
+        self.write_timeout = opts.write_timeout
+        self.accept_poll = opts.accept_poll
+        self.run_grace_seconds = opts.run_grace_seconds
+        self.host_info_source = opts.host_info_source
         self.frame_limit = policy.frame_limit
         self._server = None
         self._socket_id = None

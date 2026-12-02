@@ -29,6 +29,7 @@ from unifier.render_node import (
     STOPPED, RenderNode, require_no_native_drm, require_stopped, start_with_render_node,
     validate_saved_mounts,
 )
+from unifier.schema import bind_options
 from unifier.share_label import PRESERVE_HOST, volume_options
 from unifier.wayland import WaylandRefresh, is_managed_wayland_bind, start_with_refresh
 
@@ -861,6 +862,30 @@ def validate_created_spec(spec: CreateSpec, expected_cid: str, data: dict,
     _validate_resume_saved_mounts(spec, saved)
 
 
+@dataclass(frozen=True)
+class ExecOptions:
+    timeout: int | None
+    user: str | None = None
+
+
+@dataclass(frozen=True)
+class PackageExecOptions:
+    timeout: int | None
+    on_guest: object = None
+
+
+@dataclass(frozen=True)
+class SessionExecOptions:
+    user: str | None = None
+    interactive: bool = True
+    tty: bool = False
+    on_spawn: object = None
+    control_timeout: float = CONTROL_READY_SECONDS
+    ownership: str = 'process'
+    execution_token: str | None = None
+    application_exit_policy: str = 'wait'
+
+
 class PodmanRuntime:
     def __init__(self, runner=None, *, check_rootless=True, popen=None):
         self.runner = runner or _run_podman
@@ -1183,16 +1208,19 @@ class PodmanRuntime:
         }
 
     def exec(self, name: str, argv: list[str], *, project: str, env_id: str,
-             workdir: str | None, env: dict[str, str], capture: bool, timeout: int | None,
-             user: str | None = None) -> ExecResult:
+             workdir: str | None, env: dict[str, str], capture: bool, **kwargs) -> ExecResult:
+        opts = bind_options(ExecOptions, "PodmanRuntime.exec", None, kwargs)
         self._require_owned(name, project, env_id)
-        result = self.runner(exec_argv(name, argv, workdir=workdir, env=env, user=user),
-                             capture=capture, timeout=timeout)
+        result = self.runner(exec_argv(name, argv, workdir=workdir, env=env, user=opts.user),
+                             capture=capture, timeout=opts.timeout)
         return ExecResult(result.returncode, result.stdout or "", result.stderr or "")
 
     def package_exec(self, name: str, argv: list[str], *, project: str, env_id: str,
                      env: dict[str, str], interactive: bool, stream: bool,
-                     timeout: int | None, on_guest=None) -> ExecResult:
+                     **kwargs) -> ExecResult:
+        opts = bind_options(PackageExecOptions, "PodmanRuntime.package_exec", None, kwargs)
+        timeout = opts.timeout
+        on_guest = opts.on_guest
         from unifier.native_io import run_native
         info = self._require_owned(name, project, env_id)
         # Pin the exec to the inspected instance, and explicitly use guest root
@@ -1252,12 +1280,8 @@ class PodmanRuntime:
 
     def start_session_exec(self, name: str, argv: list[str], *, project: str,
                            env_id: str, workdir: str | None, env: dict[str, str],
-                           user: str | None = None, interactive: bool = True,
-                           tty: bool = False, on_spawn=None,
-                           control_timeout: float = CONTROL_READY_SECONDS,
-                           ownership: str = 'process', execution_token: str | None = None,
-                           application_exit_policy: str = 'wait'
-                           ) -> SessionExecution:
+                           options: SessionExecOptions | None = None,
+                           **kwargs) -> SessionExecution:
         """Start one exec and require a real guest identity before returning.
 
         No session is handed to a supervisor until the guest has reported its
@@ -1273,6 +1297,15 @@ class PodmanRuntime:
         crun host accept.  READY never travels on stdout, so the proxy's stdout
         and stderr stay whatever the command produced.
         """
+        opts = bind_options(SessionExecOptions, "PodmanRuntime.start_session_exec", options, kwargs)
+        user = opts.user
+        interactive = opts.interactive
+        tty = opts.tty
+        on_spawn = opts.on_spawn
+        control_timeout = opts.control_timeout
+        ownership = opts.ownership
+        execution_token = opts.execution_token
+        application_exit_policy = opts.application_exit_policy
         if application_exit_policy not in ('wait', 'stop-children'):
             raise UnifierError('unsupported application exit policy')
         if application_exit_policy != 'wait' and ownership != 'subreaper-v1':

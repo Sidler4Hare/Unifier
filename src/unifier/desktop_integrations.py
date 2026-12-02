@@ -10,6 +10,7 @@ choice or delete a replaced desktop file.
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import sys
@@ -32,6 +33,19 @@ from unifier.desktop_launch import (
     validate_integration_record, validate_launcher,
 )
 from unifier.project_sessions import ProjectSessions
+from unifier.schema import bind_options
+
+
+@dataclass(frozen=True)
+class DesktopInstallOptions:
+    name: str | None = None
+    icon: str | None = None
+    wm_class: str | None = None
+    mime_type: str | None = None
+    extension: str | None = None
+    desktop_alias: str | None = None
+    menu_only: bool = False
+    terminal: bool = False
 
 
 def _b64(blob: bytes | None) -> str | None:
@@ -230,26 +244,27 @@ class DesktopIntegrationManager:
         return app_instance_uuid, execution_sha256, files
 
     def install(self, project_identifier: str, *, session_uuid=None, app_id=None,
-                name: str | None = None, icon: str | None = None,
-                wm_class: str | None = None, mime_type: str | None = None,
-                extension: str | None = None, desktop_alias: str | None = None,
-                menu_only: bool = False, terminal: bool = False) -> dict:
+                options: DesktopInstallOptions | None = None, **kwargs) -> dict:
+        opts = bind_options(DesktopInstallOptions, "install", options, kwargs)
         project, launch = self._validate_install_inputs(
-            project_identifier, session_uuid, app_id, mime_type, extension, menu_only)
+            project_identifier, session_uuid, app_id, opts.mime_type,
+            opts.extension, opts.menu_only)
         project_uuid = project["project_uuid"]
-        if desktop_alias is not None:
-            desktop_name = validate_app_id(desktop_alias)
+        if opts.desktop_alias is not None:
+            desktop_name = validate_app_id(opts.desktop_alias)
         elif app_id is not None:
             desktop_name = desktop_id(self.root, app_id)
         else:
             desktop_name = desktop_id(self.root, "project-" + project_uuid[:8])
         desktop_path = self.host.applications / (desktop_name + ".desktop")
-        options = {
-            "display_name": name, "icon": icon, "wm_class": wm_class,
-            "extension": extension, "terminal": bool(terminal), "menu_only": bool(menu_only),
+        rendered_options = {
+            "display_name": opts.name, "icon": opts.icon, "wm_class": opts.wm_class,
+            "extension": opts.extension, "terminal": bool(opts.terminal),
+            "menu_only": bool(opts.menu_only),
         }
         reused = self._check_existing_desktop_path(
-            desktop_path, project_uuid, app_id, session_uuid, mime_type, options)
+            desktop_path, project_uuid, app_id, session_uuid, opts.mime_type,
+            rendered_options)
         if reused is not None:
             return reused
         foreign_existing = (
@@ -257,8 +272,10 @@ class DesktopIntegrationManager:
             and not any(record.get("desktop_path") == str(desktop_path)
                         and record["state"] != "revoked" for record in self._records()))
         integration_uuid = str(uuid.uuid4())
-        meta = {"app_id": app_id, "session_uuid": session_uuid, "name": name, "icon": icon,
-                "wm_class": wm_class, "mime_type": mime_type, "extension": extension, "terminal": terminal}
+        meta = {"app_id": app_id, "session_uuid": session_uuid, "name": opts.name,
+                "icon": opts.icon, "wm_class": opts.wm_class,
+                "mime_type": opts.mime_type, "extension": opts.extension,
+                "terminal": opts.terminal}
         app_instance_uuid, execution_sha256, files = self._render_integration_files(
             project, launch, desktop_path, integration_uuid, meta)
         stamp = self._clock()
@@ -270,8 +287,9 @@ class DesktopIntegrationManager:
             "environment_id": project["environment_binding"]["environment_id"],
             "environment_binding": dict(project["environment_binding"]),
             "desktop_id": desktop_name, "desktop_path": str(desktop_path),
-            "mime_type": mime_type, "extension": extension, "terminal": bool(terminal),
-            "options": options, "state": "planned", "files": files,
+            "mime_type": opts.mime_type, "extension": opts.extension,
+            "terminal": bool(opts.terminal),
+            "options": rendered_options, "state": "planned", "files": files,
             "conflict": None, "created_at": stamp, "updated_at": stamp,
         }
         record = self._save(record)

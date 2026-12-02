@@ -30,6 +30,17 @@ import resource
 import stat as stat_module
 import threading
 
+from unifier.schema import bind_options
+
+
+@dataclass(frozen=True)
+class _NodeFlags:
+    synthetic: bool = False
+    virtual: bool = False
+    count_ref: bool = False
+    root: bool = False
+    adopt_path: bool = False
+
 
 class ViewError(Exception):
     def __init__(self, err, message: str):
@@ -482,9 +493,8 @@ class ProjectionObjects:
             del self._inode_refs[inode]
             del self._inode_owners[inode]
 
-    def _allocate_node(self, key, anchor_fd, mode, path, provider,
-                       *, synthetic=False, virtual=False, count_ref=False,
-                       root=False, adopt_path=False):
+    def _allocate_node(self, key, anchor_fd, mode, path, provider, **kwargs):
+        flags = bind_options(_NodeFlags, "ProjectionObjects._allocate_node", None, kwargs)
         existing = self.by_key.get(key)
         if existing is not None:
             if anchor_fd is not None:
@@ -497,11 +507,11 @@ class ProjectionObjects:
             # symlink projection. Adopt it when this lookup was computed from
             # a parent whose stored path still names that parent. A synthetic
             # node is keyed by its path, so its path is not a separate fact.
-            if (adopt_path and path and existing is not self.root
+            if (flags.adopt_path and path and existing is not self.root
                     and not existing.synthetic
                     and not (existing.key and existing.key[0] == "synthetic")):
                 existing.path = path
-            if count_ref:
+            if flags.count_ref:
                 existing.nlookup += 1
             return existing
         if len(self.nodes) >= self.max_nodes:
@@ -515,7 +525,7 @@ class ProjectionObjects:
                 "projection node budget exhausted; forget unused nodes first")
         inode = None
         try:
-            inode = self._inode_for(key, root=root)
+            inode = self._inode_for(key, root=flags.root)
         except BaseException:
             if anchor_fd is not None:
                 try:
@@ -525,8 +535,8 @@ class ProjectionObjects:
             raise
         node = Node(
             nodeid=self.next_nodeid, inode=inode, key=key, path=path, mode=mode,
-            provider=provider, anchor_fd=anchor_fd, synthetic=synthetic,
-            virtual=virtual, nlookup=1 if count_ref else 0)
+            provider=provider, anchor_fd=anchor_fd, synthetic=flags.synthetic,
+            virtual=flags.virtual, nlookup=1 if flags.count_ref else 0)
         self.next_nodeid += 1
         self.nodes[node.nodeid] = node
         self.by_key[key] = node
@@ -963,23 +973,17 @@ class ProjectionObjects:
             return handle.kind
 
     # ----- directory streams ----------------------------------------------
-    def _snapshot(self, node: Node, directory_fd: int | None,
-                  *, include_stat=False, enforce_budget=False):
-        graph = self.graph
-        # A renamed directory keeps its anchor, but mounts configured at the
-        # old container path belong to that path, not to this inode.
-        path_confirmed = self._path_names_node(node)
-        injected = graph.injected_names(node.path) if path_confirmed else set()
+    def _scan_snapshot_union(self, node: Node, directory_fd: int | None,
+                             path_confirmed: bool, *, enforce_budget: bool) -> list[str]:
+        injected = self.graph.injected_names(node.path) if path_confirmed else set()
         names = []
         scan_cost = len(".") + len("..") + 2 * 64
-        available_entries = None
-        available_bytes = None
+        available_entries = available_bytes = None
         if enforce_budget:
             available_entries = self.max_dir_entries - self.dir_entry_count
             available_bytes = self.max_dir_bytes - self.dir_bytes_used
             if 2 > available_entries or scan_cost > available_bytes:
-                raise ViewError(
-                    errno.ENOSPC, "directory snapshot budget exhausted")
+                raise ViewError(errno.ENOSPC, "directory snapshot budget exhausted")
         if directory_fd is not None:
             # Stop the scan as soon as the *aggregate* remaining budget is
             # exhausted. The declared bytes budget is accounting, not an RSS
@@ -989,14 +993,11 @@ class ProjectionObjects:
                     for item in iterator:
                         name = item.name
                         names.append(name)
-                        scan_cost += len(
-                            name.encode("utf-8", "surrogateescape")) + 64
+                        scan_cost += len(name.encode("utf-8", "surrogateescape")) + 64
                         if enforce_budget and (
                                 len(names) + 2 > available_entries
                                 or scan_cost > available_bytes):
-                            raise ViewError(
-                                errno.ENOSPC,
-                                "directory snapshot budget exhausted")
+                            raise ViewError(errno.ENOSPC, "directory snapshot budget exhausted")
             except ViewError:
                 raise
             except OSError as exc:
@@ -1004,14 +1005,54 @@ class ProjectionObjects:
             names.sort()
         union = sorted(set(names) | injected)
         total_cost = len(".") + len("..") + 2 * 64 + sum(
-            len(name.encode("utf-8", "surrogateescape")) + 64
-            for name in union)
-        if enforce_budget and (
-                len(union) + 2 > available_entries
-                or total_cost > available_bytes):
-            raise ViewError(
-                errno.ENOSPC, "directory snapshot budget exhausted")
+            len(name.encode("utf-8", "surrogateescape")) + 64 for name in union)
+        if enforce_budget and (len(union) + 2 > available_entries or total_cost > available_bytes):
+            raise ViewError(errno.ENOSPC, "directory snapshot budget exhausted")
+        return union
 
+    def _snapshot_child_entry(self, node: Node, name: str, *,
+                              include_stat: bool, path_confirmed: bool) -> dict | None:
+        try:
+            child = self._lookup(
+                node.nodeid, name, count_ref=False, path_confirmed=path_confirmed)
+        except ViewError as exc:
+            # Capability names stay hidden; vanished or unreadable names are skipped.
+            if exc.errno in {errno.ENOTSUP, errno.ENOENT, errno.EACCES}:
+                return None
+            raise
+        except OSError as exc:
+            if exc.errno in {errno.ENOENT, errno.EACCES}:
+                return None
+            raise ViewError(exc.errno or errno.EIO, str(exc)) from exc
+        try:
+            observed = None
+            mode = child.mode
+            if include_stat:
+                observed = self.node_stat(child)
+                if observed is not None and not child.synthetic:
+                    mode = observed.st_mode
+            entry = {
+                "name": name, "kind": kind_for_mode(child.mode),
+                "ino": child.inode, "mode": mode,
+                "synthetic": child.synthetic, "inode_held": True,
+            }
+            if include_stat:
+                entry["observed"] = observed
+                if observed is not None and not child.synthetic:
+                    entry["stat"] = observed
+            # Keep collision ownership until RELEASEDIR even after this temporary child frees.
+            self._claim_inode(child.inode, child.key)
+            return entry
+        finally:
+            self._collect(child)
+
+    def _snapshot(self, node: Node, directory_fd: int | None,
+                  *, include_stat=False, enforce_budget=False):
+        # A renamed directory keeps its anchor, but mounts configured at the
+        # old container path belong to that path, not to this inode.
+        path_confirmed = self._path_names_node(node)
+        union = self._scan_snapshot_union(
+            node, directory_fd, path_confirmed, enforce_budget=enforce_budget)
         parent_mode = node.mode
         entries = [
             {"name": ".", "kind": "dir", "ino": node.inode,
@@ -1021,45 +1062,10 @@ class ProjectionObjects:
         ]
         try:
             for name in union:
-                try:
-                    child = self._lookup(
-                        node.nodeid, name, count_ref=False,
-                        path_confirmed=path_confirmed)
-                except ViewError as exc:
-                    if exc.errno == errno.ENOTSUP:
-                        # Capability names stay unavailable and hidden.
-                        continue
-                    if exc.errno in {errno.ENOENT, errno.EACCES}:
-                        # A name may vanish or be unreadable between scandir
-                        # and lookup; it must not become a fabricated node.
-                        continue
-                    raise
-                except OSError as exc:
-                    if exc.errno in {errno.ENOENT, errno.EACCES}:
-                        continue
-                    raise ViewError(exc.errno or errno.EIO, str(exc)) from exc
-                try:
-                    observed = None
-                    mode = child.mode
-                    if include_stat:
-                        observed = self.node_stat(child)
-                        if observed is not None and not child.synthetic:
-                            mode = observed.st_mode
-                    entry = {
-                        "name": name, "kind": kind_for_mode(child.mode),
-                        "ino": child.inode, "mode": mode,
-                        "synthetic": child.synthetic, "inode_held": True,
-                    }
-                    if include_stat:
-                        entry["observed"] = observed
-                        if observed is not None and not child.synthetic:
-                            entry["stat"] = observed
+                entry = self._snapshot_child_entry(
+                    node, name, include_stat=include_stat, path_confirmed=path_confirmed)
+                if entry is not None:
                     entries.append(entry)
-                    # Keep collision ownership until RELEASEDIR even after
-                    # this temporary child node/anchor is immediately freed.
-                    self._claim_inode(child.inode, child.key)
-                finally:
-                    self._collect(child)
             return entries
         except BaseException:
             self._release_snapshot_refs(entries)

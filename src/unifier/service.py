@@ -42,6 +42,7 @@ from unifier.file_chooser import (
     MODE_KEY, PORTAL_MODES, configured_environment, default_portal_profile,
     launch_argv, launch_environment, preflight_picker,
 )
+from unifier.schema import bind_options
 from unifier.portal_mount import (
     PORTAL_GUEST, resolve_portal_mount, validate_saved_portal_mounts,
     verify_active_portal_mount,
@@ -226,25 +227,83 @@ class CreateOptions:
 
 
 
+@dataclass(frozen=True)
+class ServiceDependencies:
+    host_kernel: str | None = None
+    clock: object = None
+    uid: int | None = None
+    gid: int | None = None
+    host_observer: object = None
+    log: object = None
+    host_desktop: object = None
+    cache_runner: object = None
+    host_facts: dict | None = None
+
+
+@dataclass(frozen=True)
+class _CreateTailOptions:
+    user_namespace: str = "rootless-default"
+    devices: list[str] | None = None
+    portals: bool | None = False
+    gpu: bool = False
+    ipc: str | None = None
+    share_label_policy: str = "preserve-host"
+    cuda_device: str | None = None
+    provision_desktop_clients: bool = False
+
+
+@dataclass(frozen=True)
+class _ResumeCreateOptions:
+    network: str = "none"
+    user_namespace: str = "rootless-default"
+    devices: list[str] | None = None
+    ipc: str | None = None
+    share_label_policy: str = "preserve-host"
+
+
+@dataclass(frozen=True)
+class _AddAppTailOptions:
+    workdir: str | None = None
+    env_overlay: dict | None = None
+    as_host_user: bool = False
+    on_demand: bool = False
+    exit_policy: str = 'wait'
+    package_origin: dict | None = None
+    desktop_required: bool = True
+    alias: str | None = None
+
+
+@dataclass(frozen=True)
+class _ExportAppTailOptions:
+    mime_type: str = "application/x-multilinux-note"
+    extension: str = "mlnote"
+    menu_only: bool = False
+    display_name: str | None = None
+    icon: str | None = None
+    wm_class: str | None = None
+    desktop_alias: str | None = None
+    terminal: bool = False
+    extra_fields: dict | None = None
+
+
 class EnvironmentService(ApplicationCatalogMixin):
     def __init__(self, root: Path, runtime, config: dict, lock: dict, *,
-                 host_kernel: str | None = None, clock=None, uid: int | None = None,
-                 gid: int | None = None, host_observer=None, log=None,
-                 host_desktop=None, cache_runner=None, host_facts: dict | None = None):
+                 deps: ServiceDependencies | None = None, **kwargs):
+        resolved = bind_options(ServiceDependencies, "EnvironmentService", deps, kwargs)
         self.root = Path(root)
         self.runtime = runtime
         self.config = config
         self.lock = lock
-        self.host_kernel = host_kernel if host_kernel is not None else os.uname().release
-        self.clock = clock or now
-        self.uid = os.getuid() if uid is None else uid
-        self.gid = os.getgid() if gid is None else gid
+        self.host_kernel = resolved.host_kernel if resolved.host_kernel is not None else os.uname().release
+        self.clock = resolved.clock or now
+        self.uid = os.getuid() if resolved.uid is None else resolved.uid
+        self.gid = os.getgid() if resolved.gid is None else resolved.gid
         self.store = EnvironmentStore(self.root)
-        self.host_observer = host_observer if host_observer is not None else HostObserver()
-        self.host_desktop = host_desktop if host_desktop is not None else HostDesktop()
-        self.cache_runner = cache_runner
-        self.host_facts = host_facts
-        self.log = log or _log_progress
+        self.host_observer = resolved.host_observer if resolved.host_observer is not None else HostObserver()
+        self.host_desktop = resolved.host_desktop if resolved.host_desktop is not None else HostDesktop()
+        self.cache_runner = resolved.cache_runner
+        self.host_facts = resolved.host_facts
+        self.log = resolved.log or _log_progress
 
     def compatibility_plan(self, target_name: str) -> dict:
         compatibility_mode(self.config)
@@ -284,18 +343,17 @@ class EnvironmentService(ApplicationCatalogMixin):
         return hardware_manager.resolve_managed_portal_mount(self.root, self.uid, record)
 
     def create(self, target_name: str, env_id: str | None, shares: list[str],
-               network: str = "none", desktop: bool = False, session: dict | None = None,
-               user_namespace: str = "rootless-default", devices: list[str] | None = None,
-               portals: bool | None = False, gpu: bool = False, ipc: str | None = None,
-               share_label_policy: str = "preserve-host", *, cuda_device: str | None = None,
-               provision_desktop_clients: bool = False) -> dict:
+               network: str = "none", desktop: bool = False,
+               session: dict | None = None, **kwargs) -> dict:
+        tail = bind_options(_CreateTailOptions, "EnvironmentService.create", None, kwargs)
         # Refuse policy violations before creating even a lock or state directory.
         resolve_target_contract(target_name, self._target(target_name))
         require_relationship(self.compatibility_plan(target_name))
         resolved_id = validate_env_id(env_id or target_name)
         options = CreateOptions(
-            target_name, resolved_id, shares, network, desktop, session, user_namespace,
-            devices, portals, gpu, ipc, share_label_policy, cuda_device, provision_desktop_clients)
+            target_name, resolved_id, shares, network, desktop, session,
+            tail.user_namespace, tail.devices, tail.portals, tail.gpu, tail.ipc,
+            tail.share_label_policy, tail.cuda_device, tail.provision_desktop_clients)
         with self._creation_lock():
             record = self._create_locked(options)
         if desktop_provisioning_failure(record):
@@ -325,21 +383,21 @@ class EnvironmentService(ApplicationCatalogMixin):
             provision_desktop_clients=options.provision_desktop_clients)
 
     def resume_create(self, target_name: str, env_id: str | None, shares: list[str], *,
-                      expected_container_id: str, network: str = "none",
-                      user_namespace: str = "rootless-default", devices: list[str] | None = None,
-                      ipc: str | None = None, share_label_policy: str = "preserve-host") -> dict:
+                      expected_container_id: str, **kwargs) -> dict:
         """Finish an explicitly identified, never-started headless creation.
 
         This does not adopt a running/previously used container, recreate it,
         or manufacture identity/inventory from caller-supplied metadata.
         """
+        opts = bind_options(_ResumeCreateOptions, "EnvironmentService.resume_create", None, kwargs)
         if not isinstance(expected_container_id, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_container_id):
             raise UnifierError("resume-create requires one complete container ID")
         resolve_target_contract(target_name, self._target(target_name))
         require_relationship(self.compatibility_plan(target_name))
         env_id = validate_env_id(env_id or target_name)
-        options = CreateOptions(target_name, env_id, shares, network, False, None, user_namespace,
-                                devices, False, False, ipc, share_label_policy)
+        options = CreateOptions(target_name, env_id, shares, opts.network, False, None,
+                                opts.user_namespace, opts.devices, False, False, opts.ipc,
+                                opts.share_label_policy)
         with self._creation_lock():
             spec, target, relationship, _ = self._prepare_create_locked(options)
             # A partial previous registration needs separate reconciliation;
@@ -1008,28 +1066,32 @@ class EnvironmentService(ApplicationCatalogMixin):
         return launch_argv(record, launch, argv, environment=environment)
 
     def add_app(self, env_id: str, app_id: str, executable: str, argv: list[str], *,
-                workdir: str | None = None, env_overlay: dict | None = None,
-                as_host_user: bool = False, on_demand: bool = False,
-                exit_policy: str = 'wait',
-                package_origin: dict | None = None,
-                desktop_required: bool = True,
-                alias: str | None = None) -> dict:
+                spec: AppAddSpec | None = None, **kwargs) -> dict:
+        if spec is not None:
+            if kwargs:
+                raise TypeError(
+                    "EnvironmentService.add_app() got unexpected keyword arguments with spec")
+            return self._add_app_spec(spec)
+        opts = bind_options(_AddAppTailOptions, "EnvironmentService.add_app", None, kwargs)
         return self._add_app_spec(AppAddSpec(
             env_id=env_id, app_id=app_id, executable=executable, argv=argv,
-            workdir=workdir, env_overlay=env_overlay, as_host_user=as_host_user,
-            on_demand=on_demand, exit_policy=exit_policy, package_origin=package_origin,
-            desktop_required=desktop_required, alias=alias,
+            workdir=opts.workdir, env_overlay=opts.env_overlay, as_host_user=opts.as_host_user,
+            on_demand=opts.on_demand, exit_policy=opts.exit_policy, package_origin=opts.package_origin,
+            desktop_required=opts.desktop_required, alias=opts.alias,
         ))
 
-    def export_app(self, app_id: str, *, mime_type: str = "application/x-multilinux-note",
-                   extension: str = "mlnote", menu_only: bool = False,
-                   display_name: str | None = None, icon: str | None = None,
-                   wm_class: str | None = None, desktop_alias: str | None = None,
-                   terminal: bool = False, extra_fields: dict | None = None) -> dict:
+    def export_app(self, app_id: str, *, spec: AppExportSpec | None = None, **kwargs) -> dict:
+        if spec is not None:
+            if kwargs:
+                raise TypeError(
+                    "EnvironmentService.export_app() got unexpected keyword arguments with spec")
+            return self._export_app_spec(spec)
+        opts = bind_options(_ExportAppTailOptions, "EnvironmentService.export_app", None, kwargs)
         return self._export_app_spec(AppExportSpec(
-            app_id=app_id, mime_type=mime_type, extension=extension, menu_only=menu_only,
-            display_name=display_name, icon=icon, wm_class=wm_class,
-            desktop_alias=desktop_alias, terminal=terminal, extra_fields=extra_fields,
+            app_id=app_id, mime_type=opts.mime_type, extension=opts.extension,
+            menu_only=opts.menu_only, display_name=opts.display_name, icon=opts.icon,
+            wm_class=opts.wm_class, desktop_alias=opts.desktop_alias,
+            terminal=opts.terminal, extra_fields=opts.extra_fields,
         ))
 
     @contextlib.contextmanager

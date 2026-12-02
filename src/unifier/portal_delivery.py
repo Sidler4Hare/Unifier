@@ -4,6 +4,7 @@ The bridge owns authorization; this module handles verified static mappings
 and bounded read-only snapshots. It never grants a parent-directory view.
 """
 from contextlib import ExitStack
+from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
@@ -18,6 +19,17 @@ from unifier.host_share_policy import HostSharePolicy
 from unifier.file_access import AccessPolicy, AccessError, decide_selection
 from unifier.file_access import local_path, mapped_path
 from unifier.file_access_store import AccessStore, GrantLedger, reclaim_directory
+from unifier.schema import bind_options
+
+
+@dataclass(frozen=True)
+class SelectionStoreOptions:
+    emit: object = None
+    max_file_bytes: int = 512 * 1024 ** 2
+    max_session_bytes: int = 1024 ** 3
+    access_root: object = None
+    environment_binding: object = None
+    lease_id: object = None
 
 
 DeliveryError = AccessError
@@ -36,31 +48,31 @@ class DeliveredPaths(list):
 
 class SelectionStore:
     """Lease-scoped snapshots; every batch is all-or-nothing and bounded."""
-    def __init__(self, directory, guest_directory, shares=(), *, emit=None,
-                 max_file_bytes=512*1024**2, max_session_bytes=1024**3,
-                 access_root=None, environment_binding=None, lease_id=None):
+    def __init__(self, directory, guest_directory, shares=(), *,
+                 options: SelectionStoreOptions | None = None, **kwargs):
+        opts = bind_options(SelectionStoreOptions, "SelectionStore", options, kwargs)
         self.directory = Path(tempfile.mkdtemp(prefix='selected-', dir=directory))
         self.guest = Path(guest_directory) / self.directory.name
         self.root_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         self.root_identity = os.fstat(self.root_fd)
         self.shares = list(shares)
-        self.emit = emit or (lambda **values: None)
-        self.max_file_bytes = max_file_bytes
-        self.max_session_bytes = max_session_bytes
+        self.emit = opts.emit or (lambda **values: None)
+        self.max_file_bytes = opts.max_file_bytes
+        self.max_session_bytes = opts.max_session_bytes
         self.used = 0
         self.batches = 0
         self.grants = {}
         self.cancelled = threading.Event()
         self.lock = threading.Lock()
         self.closed = False
-        self.access_store = AccessStore(access_root) if access_root is not None else None
+        self.access_store = AccessStore(opts.access_root) if opts.access_root is not None else None
         # Standalone offline callers own their enclosing temporary directory.
         # Production always supplies the management root outside guest mounts.
         ledger_directory = (self.access_store.directory / 'leases' if self.access_store else
                             Path(directory).parent / '.unifier-access-fixture')
         try:
-            self.ledger = GrantLedger(ledger_directory, lease_id or uuid.uuid4().hex,
-                                     environment_binding, self.directory,
+            self.ledger = GrantLedger(ledger_directory, opts.lease_id or uuid.uuid4().hex,
+                                     opts.environment_binding, self.directory,
                                      (self.root_identity.st_dev, self.root_identity.st_ino))
         except BaseException:
             os.close(self.root_fd)

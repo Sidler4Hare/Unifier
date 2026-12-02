@@ -35,6 +35,18 @@ class InstallResult:
     announce_app: bool = False
 
 
+@dataclass(frozen=True)
+class _RegistrationPlan:
+    env_id: str
+    target: str
+    local_file: str | None
+    package_name: str | None
+    txn: dict | None
+    deferred: int
+    choose_entry: object
+    internal_app_id: object
+
+
 def _app_id(executable: str, explicit: str | None,
             suggested: str | None = None) -> str:
     if explicit:
@@ -150,8 +162,9 @@ def install_application(ctx, request: InstallRequest, *, enabled: list[str],
                                 package=package_name)
                 ctx.error(message)
                 return InstallResult(1, target, env_id, None, {"error": message})
-            return _register(ctx, request, service, env_id, target, local_file,
-                             package_name, None, 0, choose_entry, internal_app_id)
+            return _register(ctx, request, service, _RegistrationPlan(
+                env_id, target, local_file, package_name, None, 0,
+                choose_entry, internal_app_id))
 
     try:
         if local_file:
@@ -194,12 +207,20 @@ def install_application(ctx, request: InstallRequest, *, enabled: list[str],
     if (txn.get('dependency_repair') or {}).get('status') == 'bundled-candidates-unverified':
         ctx.print(ctx.t('install.bundled_unverified'))
 
-    return _register(ctx, request, service, env_id, target, local_file,
-                     package_name, txn, deferred, choose_entry, internal_app_id)
+    return _register(ctx, request, service, _RegistrationPlan(
+        env_id, target, local_file, package_name, txn, deferred,
+        choose_entry, internal_app_id))
 
 
-def _register(ctx, request, service, env_id, target, local_file, package_name,
-              txn, deferred, choose_entry, internal_app_id) -> InstallResult:
+def _register(ctx, request, service, plan: _RegistrationPlan) -> InstallResult:
+    env_id = plan.env_id
+    target = plan.target
+    local_file = plan.local_file
+    package_name = plan.package_name
+    txn = plan.txn
+    deferred = plan.deferred
+    choose_entry = plan.choose_entry
+    internal_app_id = plan.internal_app_id
     record = service.store.load(env_id)
     desktop = bool(record.get("desktop"))
     if request.gui and not desktop:

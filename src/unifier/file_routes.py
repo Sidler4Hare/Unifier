@@ -235,7 +235,7 @@ class FileRoutes:
         return self.handlers.remove(identifier)
 
     # ----- file planning and execution ------------------------------------
-    def _resolve(self, path: str, intent: str) -> dict:
+    def _resolve_project_handler(self, path: str, intent: str) -> tuple[dict, dict, dict, dict]:
         if not isinstance(intent, str):
             raise UnifierError("file intent must be a string")
         if intent not in INTENTS:
@@ -264,7 +264,9 @@ class FileRoutes:
         if handler["provider"] not in PROVIDERS:
             raise UnifierError(
                 f"unsupported handler provider: {handler['provider']!r}")
+        return reference, root_record, project, handler
 
+    def _verify_route_bindings(self, project: dict, handler: dict) -> tuple[dict, dict, dict]:
         launch = self.service.show_app(handler["app_id"])
         # Read-only checks of app instance, actual container and binding.
         self.service.validate_launch_binding(launch)
@@ -286,7 +288,10 @@ class FileRoutes:
         self.service.require_record_binding(environment, project["environment_binding"])
         if environment.get("target") != project["toolchain"].get("target"):
             raise UnifierError("project toolchain target no longer matches the environment")
+        return launch, current_binding, environment
 
+    def _verify_route_access(self, project: dict, root_record: dict, reference: dict,
+                             environment: dict, intent: str) -> tuple[str, str, dict]:
         absolute = os.path.join(root_record["locator"], reference["relative_path"])
         if os.path.normpath(absolute) != absolute or not _within(absolute, root_record["locator"]):
             raise UnifierError("resolved file path escaped the registered root")
@@ -316,7 +321,13 @@ class FileRoutes:
             raise UnifierError(
                 "read-only policy requires every used environment mount to be "
                 "OS read-only; refusing a read-only label over writable mounts")
+        return absolute, cwd, scope
 
+    def _resolve(self, path: str, intent: str) -> dict:
+        reference, root_record, project, handler = self._resolve_project_handler(path, intent)
+        launch, current_binding, environment = self._verify_route_bindings(project, handler)
+        absolute, cwd, scope = self._verify_route_access(
+            project, root_record, reference, environment, intent)
         argv = render_argv(handler, launch, absolute)
         return {
             "schema_version": 1,

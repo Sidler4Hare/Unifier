@@ -23,6 +23,15 @@ from unifier.projection import (
     ViewError, _mnt_id, kind_for_mode, normalize_container_path, path_depth,
     reopen_readonly, unavailable,
 )
+from unifier.schema import bind_options
+
+
+@dataclass(frozen=True)
+class ViewLimits:
+    max_nodes: int = DEFAULT_MAX_NODES
+    max_handles: int = DEFAULT_MAX_HANDLES
+    max_dir_entries: int = DEFAULT_MAX_DIR_ENTRIES
+    max_dir_bytes: int = DEFAULT_MAX_DIR_BYTES
 
 
 @dataclass(frozen=True)
@@ -191,10 +200,8 @@ def _relative(path: str, root: str) -> str:
 class ViewBackend:
     def __init__(self, *, mountpoint: str, merged_fd: int, merged_stat,
                  mounts: list[dict], capabilities: list[str], id_map: IdMap,
-                 view_uuid: str, max_nodes: int = DEFAULT_MAX_NODES,
-                 max_handles: int = DEFAULT_MAX_HANDLES,
-                 max_dir_entries: int = DEFAULT_MAX_DIR_ENTRIES,
-                 max_dir_bytes: int = DEFAULT_MAX_DIR_BYTES):
+                 view_uuid: str, **kwargs):
+        limits = bind_options(ViewLimits, "ViewBackend", None, kwargs)
         self.mountpoint = mountpoint.rstrip("/") or "/"
         self.merged_fd = merged_fd
         self.merged_stat = merged_stat
@@ -255,8 +262,9 @@ class ViewBackend:
             self.merged = merged_provider
             self.objects = ProjectionObjects(
                 self.graph, view_uuid=self.view_uuid,
-                max_nodes=max_nodes, max_handles=max_handles,
-                max_dir_entries=max_dir_entries, max_dir_bytes=max_dir_bytes,
+                max_nodes=limits.max_nodes, max_handles=limits.max_handles,
+                max_dir_entries=limits.max_dir_entries,
+                max_dir_bytes=limits.max_dir_bytes,
                 fd_budget=self.fd_budget)
         except BaseException:
             for provider in providers:

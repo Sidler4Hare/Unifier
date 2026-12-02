@@ -701,19 +701,8 @@ class ProjectSessions:
         except BaseException:
             return False
 
-    def execute(self, session_uuid: str) -> int:
-        """Worker entry: hold the lease, track the real guest, then settle."""
-        record = self.store.read(session_uuid)
-        try:
-            self._validate_session(record)
-        except BaseException as exc:
-            self.store.update(
-                session_uuid, state="failed", error=str(exc),
-                updated_at=self.service.clock())
-            raise
-        pending = {"signal": None, "resize": False}
-        old_handlers = {}
-
+    @staticmethod
+    def _install_session_signals(record: dict, pending: dict) -> dict:
         def forward(signum, _frame):
             # Only record the request. The main-thread supervisor performs the
             # targeted guest signal; no host proxy is killed from a handler.
@@ -725,12 +714,77 @@ class ProjectSessions:
         handled = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
         if record.get("tty"):
             handled += (signal.SIGWINCH,)
+        old_handlers = {}
         for signum in handled:
             try:
                 old_handlers[signum] = signal.signal(signum, forward)
             except (ValueError, OSError):
                 pass
+        return old_handlers
 
+    @staticmethod
+    def _restore_session_signals(old_handlers: dict) -> None:
+        for signum, handler in old_handlers.items():
+            try:
+                signal.signal(signum, handler)
+            except (ValueError, OSError):
+                pass
+
+    def _settle_session_exit(self, session_uuid: str, record: dict, execution,
+                             pending: dict) -> tuple[int, bool]:
+        code, delivered, signals = self._supervise(execution, record, pending)
+        cleanup = execution.cleanup()
+        confirmed = cleanup == "gone"
+        if delivered is not None and confirmed:
+            # podman/setsid can report 0, 1 or the raw signal value from
+            # the proxy even after the guest was really signalled.  Report
+            # the shell convention once, and only with guest proof.
+            code = 128 + int(delivered)
+        state = "exited" if confirmed else "unresolved"
+        error = (None if confirmed else
+                 "guest execution could not be confirmed ended; the lease is "
+                 "kept unresolved instead of pretending a proxy exit stopped it")
+        self.store.update(
+            session_uuid, state=state, exit_code=code,
+            child_pid=None, child_stamp=None,
+            guest_state="gone" if confirmed else "unknown",
+            signals=signals, error=error,
+            finished_at=(self.service.clock() if confirmed else None),
+            updated_at=self.service.clock())
+        return code, confirmed
+
+    def _release_session_lease(self, group: LaunchGroup, token: str,
+                               session_uuid: str) -> None:
+        try:
+            group.release(token)
+        except Exception as exc:  # keep the exit record honest
+            try:
+                self.store.update(
+                    session_uuid, error=f"lease release failed: {exc}",
+                    updated_at=self.service.clock())
+            except Exception:
+                pass
+            return
+        try:
+            latest = self.store.read(session_uuid)
+            self.store.update(
+                session_uuid, lease_token=None,
+                updated_at=latest["updated_at"])
+        except Exception:
+            pass
+
+    def execute(self, session_uuid: str) -> int:
+        """Worker entry: hold the lease, track the real guest, then settle."""
+        record = self.store.read(session_uuid)
+        try:
+            self._validate_session(record)
+        except BaseException as exc:
+            self.store.update(
+                session_uuid, state="failed", error=str(exc),
+                updated_at=self.service.clock())
+            raise
+        pending = {"signal": None, "resize": False}
+        old_handlers = self._install_session_signals(record, pending)
         group = LaunchGroup(self.service, record["environment_id"])
         token = None
         execution = None
@@ -782,34 +836,15 @@ class ProjectSessions:
                 guest_pgrp=guest.pgrp, guest_sid=guest.sid,
                 guest_token=guest.token, guest_state="alive",
                 state="running", updated_at=self.service.clock())
-            code, delivered, signals = self._supervise(execution, record, pending)
-            cleanup = execution.cleanup()
-            confirmed = cleanup == "gone"
-            if delivered is not None and confirmed:
-                # podman/setsid can report 0, 1 or the raw signal value from
-                # the proxy even after the guest was really signalled.  Report
-                # the shell convention once, and only with guest proof.
-                code = 128 + int(delivered)
-            state = "exited" if confirmed else "unresolved"
-            error = (None if confirmed else
-                     "guest execution could not be confirmed ended; the lease is "
-                     "kept unresolved instead of pretending a proxy exit stopped it")
-            self.store.update(
-                session_uuid, state=state, exit_code=code,
-                child_pid=None, child_stamp=None,
-                guest_state="gone" if confirmed else "unknown",
-                signals=signals, error=error,
-                finished_at=(self.service.clock() if confirmed else None),
-                updated_at=self.service.clock())
+            code, confirmed = self._settle_session_exit(
+                session_uuid, record, execution, pending)
             return code
         except BaseException as exc:
-            if execution is not None:
-                confirmed = self._cancel_execution(execution)
-            else:
-                # A failure before any spawn attempt cannot have created a
-                # guest process. A failed readiness after spawn is deliberately
-                # not treated as proof that the guest is gone.
-                confirmed = not spawn_attempted
+            # A failure before any spawn attempt cannot have created a
+            # guest process. A failed readiness after spawn is deliberately
+            # not treated as proof that the guest is gone.
+            confirmed = (self._cancel_execution(execution) if execution is not None
+                         else not spawn_attempted)
             state = "failed" if confirmed else "unresolved"
             self.store.update(
                 session_uuid, state=state, error=str(exc),
@@ -819,29 +854,9 @@ class ProjectSessions:
                 updated_at=self.service.clock())
             raise
         finally:
-            for signum, handler in old_handlers.items():
-                try:
-                    signal.signal(signum, handler)
-                except (ValueError, OSError):
-                    pass
+            self._restore_session_signals(old_handlers)
             if token is not None and confirmed:
-                try:
-                    group.release(token)
-                except Exception as exc:  # keep the exit record honest
-                    try:
-                        self.store.update(
-                            session_uuid, error=f"lease release failed: {exc}",
-                            updated_at=self.service.clock())
-                    except Exception:
-                        pass
-                else:
-                    try:
-                        latest = self.store.read(session_uuid)
-                        self.store.update(
-                            session_uuid, lease_token=None,
-                            updated_at=latest["updated_at"])
-                    except Exception:
-                        pass
+                self._release_session_lease(group, token, session_uuid)
 
     # ----- inspection and recovery ---------------------------------------
     def _container_state(self, record: dict) -> dict:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from dataclasses import MISSING, fields as dataclass_fields, replace as dataclass_replace
 import math
 import os
 import re
@@ -282,3 +283,24 @@ def require_relative_parts(value, label: str, *,
     if any(part in {"", ".", ".."} for part in parts):
         _raise(error_cls, f"{label} must not contain empty, '.' or '..' components", code)
     return parts
+
+
+def bind_options(cls, func_name: str, options, kwargs: dict):
+    """Merge an optional frozen options dataclass with trailing keyword arguments."""
+    fields = dataclass_fields(cls)
+    allowed = {item.name for item in fields}
+    unknown = next((key for key in kwargs if key not in allowed), None)
+    if unknown is not None:
+        raise TypeError(f"{func_name}() got an unexpected keyword argument {unknown!r}")
+    if options is not None:
+        if not isinstance(options, cls):
+            raise TypeError(f"{func_name}() options must be {cls.__name__}")
+        return dataclass_replace(options, **kwargs) if kwargs else options
+    missing = next(
+        (item.name for item in fields
+         if item.default is MISSING and item.default_factory is MISSING and item.name not in kwargs),
+        None,
+    )
+    if missing is not None:
+        raise TypeError(f"{func_name}() missing required keyword-only argument: {missing!r}")
+    return cls(**kwargs)

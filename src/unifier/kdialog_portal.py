@@ -44,38 +44,43 @@ def translated_path(path, shares, *, reverse=False):
     return matches[0]
 
 
+def _decode_local_file_uri(uri: str) -> Path:
+    if not isinstance(uri, str) or len(uri) > 32768 or any(ord(char) < 32 for char in uri):
+        raise ValueError("invalid file URI from the host picker")
+    parsed = urlsplit(uri)
+    if (parsed.scheme != "file" or parsed.netloc not in ("", "localhost")
+            or parsed.query or parsed.fragment or re.search(r"%(?![0-9a-fA-F]{2})", parsed.path)):
+        raise ValueError("only local files from shared directories can be selected")
+    # The common host broker already returned a guest URI. Translating it
+    # again would deny snapshots and could route a valid path elsewhere.
+    return Path(absolute_path(unquote_to_bytes(parsed.path).decode("utf-8")))
+
+
+def _check_guest_selection(guest: Path, shares, request) -> str:
+    matches = [(absolute_path(root), writable) for _host, root, writable in shares
+               if guest.is_relative_to(absolute_path(root))]
+    depth = max((len(root.parts) for root, _ in matches), default=0)
+    writable = bool(matches) and all(value for root, value in matches if len(root.parts) == depth)
+    if guest.resolve(strict=request.mode != "save") != guest:
+        raise ValueError("the selected path resolves through a symbolic link")
+    if request.mode == "save":
+        if (not writable or not guest.parent.is_dir()
+                or not os.access(guest.parent, os.W_OK)
+                or (guest.exists() and (not guest.is_file() or not os.access(guest, os.W_OK)))):
+            raise ValueError("choose a destination in a writable Unifier shared directory")
+        return str(guest)
+    if not (guest.is_dir() if request.mode == "folder" else guest.is_file()):
+        raise ValueError("the selection is not available as the requested file type in the guest")
+    if not os.access(guest, os.R_OK | (os.X_OK if request.mode == "folder" else 0)):
+        raise ValueError("the selection is not readable inside the guest")
+    return str(guest)
+
+
 def guest_paths(uris, shares, request):
     if (not isinstance(uris, (list, tuple)) or not 1 <= len(uris) <= 256
             or (not request.multiple and len(uris) != 1)):
         raise ValueError("unexpected number of files from the host picker")
-    paths = []
-    for uri in uris:
-        if not isinstance(uri, str) or len(uri) > 32768 or any(ord(char) < 32 for char in uri):
-            raise ValueError("invalid file URI from the host picker")
-        parsed = urlsplit(uri)
-        if (parsed.scheme != "file" or parsed.netloc not in ("", "localhost")
-                or parsed.query or parsed.fragment or re.search(r"%(?![0-9a-fA-F]{2})", parsed.path)):
-            raise ValueError("only local files from shared directories can be selected")
-        # The common host broker already returned a guest URI. Translating it
-        # again would deny snapshots and could route a valid path elsewhere.
-        guest = Path(absolute_path(unquote_to_bytes(parsed.path).decode("utf-8")))
-        matches = [(absolute_path(root), writable) for _host, root, writable in shares
-                   if guest.is_relative_to(absolute_path(root))]
-        depth = max((len(root.parts) for root, _ in matches), default=0)
-        writable = bool(matches) and all(value for root, value in matches if len(root.parts) == depth)
-        if guest.resolve(strict=request.mode != "save") != guest:
-            raise ValueError("the selected path resolves through a symbolic link")
-        if request.mode == "save":
-            if (not writable or not guest.parent.is_dir()
-                    or not os.access(guest.parent, os.W_OK)
-                    or (guest.exists() and (not guest.is_file() or not os.access(guest, os.W_OK)))):
-                raise ValueError("choose a destination in a writable Unifier shared directory")
-        elif not (guest.is_dir() if request.mode == "folder" else guest.is_file()):
-            raise ValueError("the selection is not available as the requested file type in the guest")
-        elif not os.access(guest, os.R_OK | (os.X_OK if request.mode == "folder" else 0)):
-            raise ValueError("the selection is not readable inside the guest")
-        paths.append(str(guest))
-    return paths
+    return [_check_guest_selection(_decode_local_file_uri(uri), shares, request) for uri in uris]
 
 
 def picker_options(request, shares, variant, token):

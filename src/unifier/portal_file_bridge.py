@@ -7,6 +7,7 @@ Response from the current host Portal owner authorizes selected-file delivery.
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 import ctypes
+from dataclasses import dataclass
 import struct
 import argparse
 import json
@@ -21,6 +22,7 @@ from gi.repository import Gio, GLib
 from unifier import __version__
 from unifier.portal_delivery import SelectionStore
 from unifier.file_access import PROTOCOL_VERSION
+from unifier.schema import bind_options
 
 PORTAL = 'org.freedesktop.portal.Desktop'
 CHOOSER = 'org.freedesktop.portal.FileChooser'
@@ -478,20 +480,31 @@ class Client:
         return False
 
 
+@dataclass(frozen=True)
+class RelayOptions:
+    upstream: str = 'unix:path=bus'
+    parent: object = None
+    queue_limit: int = MAX_QUEUED_BYTES
+    clock: object = time.monotonic
+    access_root: object = None
+    environment_binding: object = None
+    lease_id: object = None
+    ready_fd: object = None
+
+
 class Relay:
-    def __init__(self, directory, guest, shares, *, upstream='unix:path=bus', parent=None,
-                 queue_limit=MAX_QUEUED_BYTES, clock=time.monotonic, access_root=None,
-                 environment_binding=None, lease_id=None, ready_fd=None):
+    def __init__(self, directory, guest, shares, *, options: RelayOptions | None = None, **kwargs):
+        opts = bind_options(RelayOptions, 'Relay', options, kwargs)
         self.directory = Path(directory)
-        self.upstream = upstream
-        self.parent = parent
-        self.ready_fd = ready_fd
+        self.upstream = opts.upstream
+        self.parent = opts.parent
+        self.ready_fd = opts.ready_fd
         self.clients = set()
-        self.clock = clock
+        self.clock = opts.clock
         # Budget for frames awaiting main-context dispatch or a handle reply.
         # GIO transport buffers and copy state are outside this wire estimate.
         self.queue_lock = threading.Lock()
-        self.queue_limit = queue_limit
+        self.queue_limit = opts.queue_limit
         self.queued_bytes = 0
         self.audit_bytes = 0
         self.watches = {}
@@ -502,15 +515,15 @@ class Relay:
         GLib.io_add_watch(self.read_fd, GLib.IO_IN, self.read_events)
         self.busy = 0
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='portal-selection')
-        self.control = connect(upstream)
+        self.control = connect(opts.upstream)
         self.loop = GLib.MainLoop()
         observer = Gio.DBusAuthObserver()
         observer.connect('authorize-authenticated-peer', self.authorize)
         self.server = Gio.DBusServer.new_sync('unix:path=files-bus', Gio.DBusServerFlags.NONE,
                                              Gio.dbus_generate_guid(), observer, None)
         self.server.connect('new-connection', self.accept)
-        self.store = SelectionStore(directory, guest, shares, emit=self.emit, access_root=access_root,
-                                    environment_binding=environment_binding, lease_id=lease_id)
+        self.store = SelectionStore(directory, guest, shares, emit=self.emit, access_root=opts.access_root,
+                                    environment_binding=opts.environment_binding, lease_id=opts.lease_id)
 
     @staticmethod
     def authorize(observer, stream, credentials):

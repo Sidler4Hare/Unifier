@@ -1,5 +1,6 @@
 """Unit tests for the declarative schema helpers and structured UnifierError."""
 
+from dataclasses import dataclass, field
 import unittest
 
 from unifier.bridge_protocol import BridgeError
@@ -109,6 +110,24 @@ class SchemaTests(unittest.TestCase):
         for bad in ("", "/abs", "a/../b", "a/./b", "a//b", "a/\x00b", "a/\nb"):
             with self.assertRaises(UnifierError):
                 schema.require_relative_parts(bad, "rel")
+
+    def test_bind_options_validates_unknown_missing_and_override_kwargs(self):
+        @dataclass(frozen=True)
+        class SampleOptions:
+            required_timeout: int | None
+            flag: bool = False
+            items: tuple[str, ...] = field(default_factory=tuple)
+
+        opts = schema.bind_options(SampleOptions, "fn", None, {"required_timeout": 5})
+        self.assertEqual((opts.required_timeout, opts.flag, opts.items), (5, False, ()))
+        updated = schema.bind_options(SampleOptions, "fn", opts, {"flag": True})
+        self.assertEqual((updated.required_timeout, updated.flag), (5, True))
+        with self.assertRaisesRegex(TypeError, r"unexpected keyword argument 'bogus'"):
+            schema.bind_options(SampleOptions, "fn", None, {"required_timeout": 1, "bogus": 2})
+        with self.assertRaisesRegex(TypeError, r"missing required keyword-only argument: 'required_timeout'"):
+            schema.bind_options(SampleOptions, "fn", None, {"flag": True})
+        with self.assertRaisesRegex(TypeError, r"options must be SampleOptions"):
+            schema.bind_options(SampleOptions, "fn", object(), {})
 
 
 if __name__ == "__main__":

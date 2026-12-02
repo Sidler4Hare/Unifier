@@ -43,29 +43,86 @@ def _journal(path, state, *, cid, view_uuid, nonce, pid, stamp, **extra):
     })
 
 
-def main(argv=None) -> int:
+def _parse_broker_args(argv):
     parser = argparse.ArgumentParser(prog="unifier view _broker")
     parser.add_argument("--cid", required=True)
     parser.add_argument("--socket", required=True)
     parser.add_argument("--journal", required=True)
     parser.add_argument("--nonce", required=True)
     parser.add_argument("--view-uuid", required=True)
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
+
+
+def _mount_and_handoff(args, client, pid, stamp, send_error, state) -> bool:
+    _journal(args.journal, "mounting", cid=args.cid,
+             view_uuid=args.view_uuid, nonce=args.nonce, pid=pid, stamp=stamp)
+    result = subprocess.run(
+        ["podman", "mount", args.cid], capture_output=True, text=True,
+        timeout=30, check=False)
+    if result.returncode != 0:
+        detail = ((result.stderr or "") + (result.stdout or ""))[-2000:]
+        _journal(args.journal, "mount-failed", cid=args.cid,
+                 view_uuid=args.view_uuid, nonce=args.nonce, pid=pid,
+                 stamp=stamp, error=detail)
+        send_error(detail)
+        return False
+    # From here on one Podman mount reference is owned by this process.
+    state["mounted"] = True
+    lines = [line.strip() for line in (result.stdout or "").splitlines()
+             if line.strip()]
+    if not lines:
+        send_error("podman mount returned no path")
+        return False
+    merged = lines[-1]
+    try:
+        descriptor = os.open(merged, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        send_error(f"could not open merged root: {exc}")
+        return False
+    try:
+        observed = os.fstat(descriptor)
+        mnt_id = _mnt_id(descriptor)
+        if mnt_id is None:
+            send_error("merged root has no mnt_id")
+            return False
+        _journal(args.journal, "mounted", cid=args.cid,
+                 view_uuid=args.view_uuid, nonce=args.nonce, pid=pid,
+                 stamp=stamp, merged_path=merged, dev=observed.st_dev,
+                 ino=observed.st_ino, mnt_id=mnt_id)
+
+        def map_lines(path):
+            try:
+                return [line.strip() for line in open(path, encoding="utf-8")
+                        if line.strip()]
+            except OSError:
+                return []
+        metadata = {
+            "ok": True, "merged_path": merged, "dev": observed.st_dev,
+            "ino": observed.st_ino, "mnt_id": mnt_id,
+            "broker_pid": pid, "broker_stamp": stamp, "nonce": args.nonce,
+            "storage_uid_map": map_lines("/proc/self/uid_map"),
+            "storage_gid_map": map_lines("/proc/self/gid_map"),
+        }
+        client.sendmsg(
+            [(json.dumps(metadata).encode() + b"\n")],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+              array.array("i", [descriptor]))])
+    finally:
+        os.close(descriptor)
+    return True
+
+
+def main(argv=None) -> int:
+    args = _parse_broker_args(argv)
     stop = threading.Event()
-
-    def on_signal(_signum, _frame):
-        stop.set()
-
-    signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, lambda _s, _f: stop.set())
+    signal.signal(signal.SIGINT, lambda _s, _f: stop.set())
     pid = os.getpid()
     stamp = process_stamp(pid)
     if stamp is None:
         return 1
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    mounted = False
-    released = False
-    release_started = False
+    state = {"mounted": False, "released": False, "release_started": False}
 
     def send_error(message):
         try:
@@ -76,8 +133,7 @@ def main(argv=None) -> int:
 
     def release(reason):
         """Release this broker's one mount reference, journaling every step."""
-        nonlocal released, release_started
-        release_started = True
+        state["release_started"] = True
         _journal(args.journal, "releasing", cid=args.cid,
                  view_uuid=args.view_uuid, nonce=args.nonce, pid=pid,
                  stamp=stamp, reason=reason)
@@ -91,7 +147,7 @@ def main(argv=None) -> int:
                      stamp=stamp, error=detail, reason=reason)
             print(detail, file=sys.stderr)
             return False
-        released = True
+        state["released"] = True
         _journal(args.journal, "released", cid=args.cid,
                  view_uuid=args.view_uuid, nonce=args.nonce, pid=pid,
                  stamp=stamp, reason=reason)
@@ -99,62 +155,8 @@ def main(argv=None) -> int:
 
     try:
         client.connect(args.socket)
-        _journal(args.journal, "mounting", cid=args.cid,
-                 view_uuid=args.view_uuid, nonce=args.nonce, pid=pid, stamp=stamp)
-        result = subprocess.run(
-            ["podman", "mount", args.cid], capture_output=True, text=True,
-            timeout=30, check=False)
-        if result.returncode != 0:
-            detail = ((result.stderr or "") + (result.stdout or ""))[-2000:]
-            _journal(args.journal, "mount-failed", cid=args.cid,
-                     view_uuid=args.view_uuid, nonce=args.nonce, pid=pid,
-                     stamp=stamp, error=detail)
-            send_error(detail)
+        if not _mount_and_handoff(args, client, pid, stamp, send_error, state):
             return 1
-        # From here on one Podman mount reference is owned by this process.
-        mounted = True
-        lines = [line.strip() for line in (result.stdout or "").splitlines()
-                 if line.strip()]
-        if not lines:
-            send_error("podman mount returned no path")
-            return 1
-        merged = lines[-1]
-        try:
-            descriptor = os.open(
-                merged, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
-        except OSError as exc:
-            send_error(f"could not open merged root: {exc}")
-            return 1
-        try:
-            observed = os.fstat(descriptor)
-            mnt_id = _mnt_id(descriptor)
-            if mnt_id is None:
-                send_error("merged root has no mnt_id")
-                return 1
-            _journal(args.journal, "mounted", cid=args.cid,
-                     view_uuid=args.view_uuid, nonce=args.nonce, pid=pid,
-                     stamp=stamp, merged_path=merged, dev=observed.st_dev,
-                     ino=observed.st_ino, mnt_id=mnt_id)
-
-            def map_lines(path):
-                try:
-                    return [line.strip() for line in open(path, encoding="utf-8")
-                            if line.strip()]
-                except OSError:
-                    return []
-            metadata = {
-                "ok": True, "merged_path": merged, "dev": observed.st_dev,
-                "ino": observed.st_ino, "mnt_id": mnt_id,
-                "broker_pid": pid, "broker_stamp": stamp, "nonce": args.nonce,
-                "storage_uid_map": map_lines("/proc/self/uid_map"),
-                "storage_gid_map": map_lines("/proc/self/gid_map"),
-            }
-            client.sendmsg(
-                [(json.dumps(metadata).encode() + b"\n")],
-                [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
-                  array.array("i", [descriptor]))])
-        finally:
-            os.close(descriptor)
         client.close()
         client = None
         while not stop.wait(0.5):
@@ -169,7 +171,7 @@ def main(argv=None) -> int:
         # A normal exception after mount but before/after the handoff must not
         # leave an untracked reference. SIGKILL bypasses this and leaves the
         # journal for recovery. A failed/ambiguous release is never retried.
-        if mounted and not released and not release_started:
+        if state["mounted"] and not state["released"] and not state["release_started"]:
             try:
                 release("broker-exception")
             except Exception:

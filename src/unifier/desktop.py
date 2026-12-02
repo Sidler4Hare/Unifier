@@ -9,6 +9,7 @@ container label.
 This module does not import the environment service.
 """
 
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ import subprocess
 
 from unifier.errors import UnifierError
 from unifier.runtime import project_token
+from unifier.schema import bind_options
 
 
 APP_ID = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
@@ -186,13 +188,21 @@ def desktop_id(project_root: Path, app_id: str) -> str:
     return f"multilinux-{project_token(project_root)}-{app_id}"
 
 
+@dataclass(frozen=True)
+class DesktopEntryOptions:
+    icon: str | None = None
+    wm_class: str | None = None
+    terminal: bool = False
+    integration_uuid: str | None = None
+    session_uuid: str | None = None
+    extra_fields: dict | None = None
+
+
 def render_desktop_entry(*, launcher: list[str], app_id: str, environment_id: str,
                          project: str, mime_type: str | None, name: str,
-                         icon: str | None = None, wm_class: str | None = None,
-                         terminal: bool = False, integration_uuid: str | None = None,
-                         session_uuid: str | None = None,
-                         extra_fields: dict | None = None) -> str:
-    for value in (name, icon, wm_class):
+                         options: DesktopEntryOptions | None = None, **kwargs) -> str:
+    opts = bind_options(DesktopEntryOptions, "render_desktop_entry", options, kwargs)
+    for value in (name, opts.icon, opts.wm_class):
         if value is not None and any(ch in value for ch in ('\n', '\r', '\x00')):
             raise UnifierError('desktop fields must be a single line')
     exec_line = render_exec(launcher, "%f" if mime_type else None)
@@ -203,17 +213,17 @@ def render_desktop_entry(*, launcher: list[str], app_id: str, environment_id: st
         f"Name={name}",
         f"Comment=Run application in environment {environment_id}",
         f"Exec={exec_line}",
-        f"Terminal={'true' if terminal else 'false'}",
+        f"Terminal={'true' if opts.terminal else 'false'}",
         "Categories=Utility;",
         f"X-Multilinux-App={app_id}",
         f"X-Multilinux-Environment={environment_id}",
         f"X-Multilinux-Project={project}",
     ]
-    if integration_uuid:
-        lines.append(f"X-Multilinux-Integration={integration_uuid}")
-    if session_uuid:
-        lines.append(f"X-Multilinux-Session={session_uuid}")
-    for key, value in (extra_fields or {}).items():
+    if opts.integration_uuid:
+        lines.append(f"X-Multilinux-Integration={opts.integration_uuid}")
+    if opts.session_uuid:
+        lines.append(f"X-Multilinux-Session={opts.session_uuid}")
+    for key, value in (opts.extra_fields or {}).items():
         if not isinstance(key, str) or not key or any(ch in key for ch in "=\n\r\x00"):
             raise UnifierError("desktop extra field name is invalid")
         if not isinstance(value, str) or any(ch in value for ch in "\n\r\x00"):
@@ -222,10 +232,10 @@ def render_desktop_entry(*, launcher: list[str], app_id: str, environment_id: st
     lines.append("")
     if mime_type:
         lines.insert(6, f"MimeType={mime_type};")
-    if icon:
-        lines.insert(6, f"Icon={icon}")
-    if wm_class:
-        lines.insert(6, f"StartupWMClass={wm_class}")
+    if opts.icon:
+        lines.insert(6, f"Icon={opts.icon}")
+    if opts.wm_class:
+        lines.insert(6, f"StartupWMClass={opts.wm_class}")
     return "\n".join(lines)
 
 

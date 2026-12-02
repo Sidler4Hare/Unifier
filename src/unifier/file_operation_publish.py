@@ -446,6 +446,73 @@ class _TargetPublish:
         if record.get("state") in CLEANUP_STATES:
             self._cleanup_run(record)
 
+    def _claim_linked_target(self, record: dict, target_stat, stage_name: str | None,
+                             stage_stat) -> None:
+        if not (stage_name and stage_stat is not None
+                and self._stage_identity_matches(record, stage_stat)
+                and (target_stat.st_dev, target_stat.st_ino) == (
+                    stage_stat.st_dev, stage_stat.st_ino)):
+            raise _Conflict(
+                "target already exists and is not this operation's exact staging "
+                "inode; target and source are retained")
+        # The process exited after linkat but before the journal
+        # recorded TARGET_PUBLISHED.  The stage inode is the
+        # operation-specific ownership evidence.
+        record["published"] = {
+            "dev": target_stat.st_dev,
+            "ino": target_stat.st_ino,
+            "size": target_stat.st_size,
+            "sha256": record["stage"].get("sha256"),
+            "nlink": target_stat.st_nlink,
+            "published_at": self.clock(),
+        }
+        self._transition(record, "TARGET_PUBLISHED")
+        self._verify_published_ownership(record, require_stage=True, verify_content=True)
+        self._commit_registry(record, require_existing=False)
+
+    def _reconcile_existing_stage(self, record: dict, source: dict, source_fd: int,
+                                  target_parent_fd: int, stage_name: str,
+                                  stage_stat) -> None:
+        if not self._stage_identity_matches(record, stage_stat):
+            raise _Reconcile(
+                "staging path was replaced by an unrelated object; refusing "
+                "to claim or unlink it")
+        if record["stage"].get("ready"):
+            stage_fd_read = os.open(stage_name, _READ_FLAGS, dir_fd=target_parent_fd)
+            try:
+                stage_observed = os.fstat(stage_fd_read)
+                if not self._stage_identity_matches(record, stage_observed):
+                    raise _Reconcile("staging inode changed")
+                stage_digest, stage_size = _hash_fd(stage_fd_read)
+            finally:
+                os.close(stage_fd_read)
+            if (stage_size != record["stage"].get("size")
+                    or stage_digest != record["stage"].get("sha256")):
+                raise _Reconcile(
+                    "staging content no longer matches its persisted hash; "
+                    "refusing to publish it")
+            source_digest, source_size = _hash_fd(source_fd)
+            if (source_digest != record["stage"].get("sha256")
+                    or source_size != stage_size):
+                raise _Conflict(
+                    "source content changed after staging; source and staging "
+                    "are retained")
+            record["source"]["sha256"] = source_digest
+            record["source"]["verified_size"] = source_size
+            return
+        # The journaling order is STAGING before O_EXCL creation, so a
+        # partial stage with a recorded inode is provably this operation's
+        # own file.  With the target absent and the source unchanged it is
+        # safe to remove that exact inode and retry on a fresh nonce.
+        if stage_stat.st_size > source["observed_version"]["size"]:
+            raise _Reconcile(
+                "partial staging file is larger than the recorded source; "
+                "preserving it for reconciliation")
+        self._unlink_at(target_parent_fd, stage_name)
+        record["stage"]["removed_for_retry"] = True
+        self._plan_stage(record)
+        self._write_journal(record)
+
     def _resume_before_publish(self, record: dict) -> None:
         source_record, target_record = self._load_records(record)
         source = record["source"]
@@ -468,74 +535,14 @@ class _TargetPublish:
             stage_stat = (self._lstat_at(target_parent_fd, stage_name)
                           if stage_name else None)
             if target_stat is not None:
-                if (stage_name and stage_stat is not None
-                        and self._stage_identity_matches(record, stage_stat)
-                        and (target_stat.st_dev, target_stat.st_ino) == (
-                            stage_stat.st_dev, stage_stat.st_ino)):
-                    # The process exited after linkat but before the journal
-                    # recorded TARGET_PUBLISHED.  The stage inode is the
-                    # operation-specific ownership evidence.
-                    record["published"] = {
-                        "dev": target_stat.st_dev,
-                        "ino": target_stat.st_ino,
-                        "size": target_stat.st_size,
-                        "sha256": record["stage"].get("sha256"),
-                        "nlink": target_stat.st_nlink,
-                        "published_at": self.clock(),
-                    }
-                    self._transition(record, "TARGET_PUBLISHED")
-                    self._verify_published_ownership(
-                        record, require_stage=True, verify_content=True)
-                    self._commit_registry(record, require_existing=False)
-                    _close_fds(source_fd, source_parent_fd, source_root_fd)
-                    source_fd = source_parent_fd = source_root_fd = None
-                    self._finish_committed(record)
-                    return
-                raise _Conflict(
-                    "target already exists and is not this operation's exact staging "
-                    "inode; target and source are retained")
+                self._claim_linked_target(record, target_stat, stage_name, stage_stat)
+                _close_fds(source_fd, source_parent_fd, source_root_fd)
+                source_fd = source_parent_fd = source_root_fd = None
+                self._finish_committed(record)
+                return
             if stage_stat is not None:
-                if not self._stage_identity_matches(record, stage_stat):
-                    raise _Reconcile(
-                        "staging path was replaced by an unrelated object; refusing "
-                        "to claim or unlink it")
-                if record["stage"].get("ready"):
-                    stage_fd_read = os.open(stage_name, _READ_FLAGS,
-                                            dir_fd=target_parent_fd)
-                    try:
-                        stage_observed = os.fstat(stage_fd_read)
-                        if not self._stage_identity_matches(record, stage_observed):
-                            raise _Reconcile("staging inode changed")
-                        stage_digest, stage_size = _hash_fd(stage_fd_read)
-                    finally:
-                        os.close(stage_fd_read)
-                    if (stage_size != record["stage"].get("size")
-                            or stage_digest != record["stage"].get("sha256")):
-                        raise _Reconcile(
-                            "staging content no longer matches its persisted hash; "
-                            "refusing to publish it")
-                    source_digest, source_size = _hash_fd(source_fd)
-                    if (source_digest != record["stage"].get("sha256")
-                            or source_size != stage_size):
-                        raise _Conflict(
-                            "source content changed after staging; source and staging "
-                            "are retained")
-                    record["source"]["sha256"] = source_digest
-                    record["source"]["verified_size"] = source_size
-                else:
-                    # The journaling order is STAGING before O_EXCL creation, so a
-                    # partial stage with a recorded inode is provably this operation's
-                    # own file.  With the target absent and the source unchanged it is
-                    # safe to remove that exact inode and retry on a fresh nonce.
-                    if stage_stat.st_size > source["observed_version"]["size"]:
-                        raise _Reconcile(
-                            "partial staging file is larger than the recorded source; "
-                            "preserving it for reconciliation")
-                    self._unlink_at(target_parent_fd, stage_name)
-                    record["stage"]["removed_for_retry"] = True
-                    self._plan_stage(record)
-                    self._write_journal(record)
-                    stage_stat = None
+                self._reconcile_existing_stage(
+                    record, source, source_fd, target_parent_fd, stage_name, stage_stat)
             elif record["stage"].get("dev") is not None:
                 raise _Reconcile(
                     "the recorded staging inode is missing; refusing to claim a "

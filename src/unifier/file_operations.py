@@ -24,6 +24,7 @@ fidelity, or an atomic cross-filesystem move.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import fcntl
 import json
 import os
@@ -33,6 +34,18 @@ import uuid
 
 from unifier import schema
 from unifier.errors import UnifierError
+
+
+@dataclass(frozen=True)
+class _RecordSides:
+    source_record: dict
+    source_relative: str
+    source_parts: list[str]
+    target_record: dict
+    target_relative: str
+    target_parts: list[str]
+    source_version: dict
+    target_parent_stat: os.stat_result
 from unifier.file_operation_cleanup import _SourceCleanup
 from unifier.file_operation_journal import (
     CAPABILITIES,
@@ -365,26 +378,22 @@ class FileOperations(_TargetPublish, _SourceCleanup):
             "parent_parts": parts[:-1],
         }
 
-    def _new_record(self, operation: str, source_record: dict,
-                    source_relative: str, source_parts: list[str],
-                    target_record: dict, target_relative: str,
-                    target_parts: list[str], source_version: dict,
-                    target_parent_stat: os.stat_result, *,
+    def _new_record(self, operation: str, sides: _RecordSides, *,
                     source_parent_stat: os.stat_result | None = None,
                     cleanup_requested: bool = False,
                     cleanup_authorized: bool = False) -> dict:
         now = self.clock()
-        source = self._side(source_record, source_relative, source_parts)
-        source["observed_version"] = source_version
+        source = self._side(sides.source_record, sides.source_relative, sides.source_parts)
+        source["observed_version"] = sides.source_version
         source["sha256"] = None
-        source["source_view"] = source_record.get("source_view")
-        source["cleanup_policy"] = source_record.get("cleanup_policy", "retain")
+        source["source_view"] = sides.source_record.get("source_view")
+        source["cleanup_policy"] = sides.source_record.get("cleanup_policy", "retain")
         if source_parent_stat is not None:
             source["parent_dev"] = source_parent_stat.st_dev
             source["parent_ino"] = source_parent_stat.st_ino
-        target = self._side(target_record, target_relative, target_parts)
-        target["parent_dev"] = target_parent_stat.st_dev
-        target["parent_ino"] = target_parent_stat.st_ino
+        target = self._side(sides.target_record, sides.target_relative, sides.target_parts)
+        target["parent_dev"] = sides.target_parent_stat.st_dev
+        target["parent_ino"] = sides.target_parent_stat.st_ino
         target["overwrite"] = False
         return {
             "schema_version": SCHEMA_VERSION,
@@ -406,15 +415,15 @@ class FileOperations(_TargetPublish, _SourceCleanup):
             },
             "registry": {"committed": False, "committed_at": None},
             "provenance": {
-                "source_root_uuid": source_record["root_uuid"],
-                "source_relative_path": source_relative,
-                "source_management_domain": source_record["management_domain"],
-                "source_view_uuid": (source_record.get("source_view") or {}).get(
-                    "view_uuid") if isinstance(source_record.get("source_view"), dict) else None,
+                "source_root_uuid": sides.source_record["root_uuid"],
+                "source_relative_path": sides.source_relative,
+                "source_management_domain": sides.source_record["management_domain"],
+                "source_view_uuid": (sides.source_record.get("source_view") or {}).get(
+                    "view_uuid") if isinstance(sides.source_record.get("source_view"), dict) else None,
                 "note": "target uses the destination management domain; source is "
                         "independent provenance",
             },
-            "management_domain": target_record["management_domain"],
+            "management_domain": sides.target_record["management_domain"],
             "execution": {
                 "authorized": False,
                 "interpreter": None,
@@ -426,14 +435,14 @@ class FileOperations(_TargetPublish, _SourceCleanup):
                 "requested": bool(cleanup_requested),
                 "authorized": bool(cleanup_authorized),
                 "mode": "controlled" if cleanup_authorized else "retain",
-                "policy_snapshot": source_record.get("cleanup_policy", "retain"),
-                "root_uuid": source_record["root_uuid"],
-                "root_dev": source_record["root_dev"],
-                "root_ino": source_record["root_ino"],
-                "locator": source_record["locator"],
-                "access_policy": source_record["access_policy"],
-                "backend": source_record["backend"],
-                "source_view_present": bool(source_record.get("source_view")),
+                "policy_snapshot": sides.source_record.get("cleanup_policy", "retain"),
+                "root_uuid": sides.source_record["root_uuid"],
+                "root_dev": sides.source_record["root_dev"],
+                "root_ino": sides.source_record["root_ino"],
+                "locator": sides.source_record["locator"],
+                "access_policy": sides.source_record["access_policy"],
+                "backend": sides.source_record["backend"],
+                "source_view_present": bool(sides.source_record.get("source_view")),
                 "authorized_at": now if cleanup_authorized else None,
                 "state": "pending" if cleanup_authorized else "not_requested",
                 "performed": False,
@@ -607,9 +616,13 @@ class FileOperations(_TargetPublish, _SourceCleanup):
                     self._open_target_for_new(record=None, target_record=target_record,
                                               target_parts=target_parts)
                 record = self._new_record(
-                    operation, source_record, source_relative, source_parts,
-                    target_record, target_relative, target_parts, source_view,
-                    parent_stat, source_parent_stat=os.fstat(source_parent_fd),
+                    operation,
+                    _RecordSides(
+                        source_record, source_relative, source_parts,
+                        target_record, target_relative, target_parts,
+                        source_view, parent_stat,
+                    ),
+                    source_parent_stat=os.fstat(source_parent_fd),
                     cleanup_requested=cleanup_requested,
                     cleanup_authorized=cleanup_requested)
                 self._transition(record, "INTENT_DURABLE")

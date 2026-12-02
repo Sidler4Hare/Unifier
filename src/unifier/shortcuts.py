@@ -33,6 +33,7 @@ from unifier.install import (
 )
 from unifier.install_state import InstallState
 from unifier.routing import route_package
+from unifier.schema import bind_options
 from unifier.native_io import add_package_arguments, package_options
 from unifier.package_offer import (
     DESKTOP_ID,
@@ -1977,17 +1978,30 @@ def _invoke_shortcut(context, handler, argv):
         return 1
 
 
-def build_context(root: Path | None = None, *, out=None, err=None,
-                  runtime=None, config=None, lock=None, input_fn=None,
-                  stdin_isatty=None, environ=None,
-                  locale_files=None, service_kwargs=None) -> Context:
+@dataclass(frozen=True)
+class ContextOptions:
+    out: object = None
+    err: object = None
+    runtime: object = None
+    config: dict | None = None
+    lock: dict | None = None
+    input_fn: object = None
+    stdin_isatty: bool | None = None
+    environ: dict | None = None
+    locale_files: tuple[str, ...] | None = None
+    service_kwargs: dict | None = None
+
+
+def build_context(root: Path | None = None, *,
+                  options: ContextOptions | None = None, **kwargs) -> Context:
+    opts = bind_options(ContextOptions, "build_context", options, kwargs)
     return Context(
         root=Path(root or installation_root()),
-        config=config, lock=lock, runtime=runtime,
-        environ=environ, locale_files=locale_files,
-        stdin_isatty=stdin_isatty, input_fn=input_fn,
-        service_kwargs=service_kwargs or {},
-        out=out or sys.stdout, err=err or sys.stderr)
+        config=opts.config, lock=opts.lock, runtime=opts.runtime,
+        environ=opts.environ, locale_files=opts.locale_files,
+        stdin_isatty=opts.stdin_isatty, input_fn=opts.input_fn,
+        service_kwargs=opts.service_kwargs or {},
+        out=opts.out or sys.stdout, err=opts.err or sys.stderr)
 
 
 def main(argv: list[str], *, context: Context | None = None,
