@@ -20,6 +20,7 @@ sys.path[:0] = [str(ROOT / 'src'), str(ROOT)]
 
 from tools import reuse_test_guard as reuse
 from tools import hardware_amd_receipts
+from tools import hardware_historical_replay
 from tools import hardware_probe_runners
 from tools import vulkan_probe
 from tools import v100_media_probe
@@ -42,6 +43,17 @@ from unifier.runtime import CreateSpec, PodmanRuntime, SLEEPER, _run_podman, con
 from unifier.packages import install_commands, inventory_argv, native_env, validate_package_name
 from unifier.store import EnvironmentStore
 
+
+def _load_historical_hashes():
+    return json.loads((ROOT / 'fixtures/hardware/historical_guard_hashes.json').read_text(encoding='utf-8'))
+
+
+_HISTORICAL_HASHES = _load_historical_hashes()
+_PROBES_DATA = _HISTORICAL_HASHES['hardware_probes']
+_ARCH_DATA = _HISTORICAL_HASHES['arch_recovery']
+_INTEL_DATA = _HISTORICAL_HASHES['intel_historical']
+_AMD_DATA = _HISTORICAL_HASHES['amd_historical']
+
 ENTRY = Path(__file__).resolve()
 PYTHON = '/usr/bin/python3'
 BOOTSTRAP_PHASES = {'create', 'resume', 'amd-bootstrap-recover'}
@@ -49,24 +61,24 @@ BUILTIN_PHASES = BOOTSTRAP_PHASES | {'recover', 'egl', 'vulkan', 'media-recover'
 PACKAGE_MAINTENANCE_PHASES = {'native-repair', 'recover'}
 PHASES = BUILTIN_PHASES | {'prepare', 'gpu', 'native-repair', 'media'}
 EGL_PROBE = ROOT/'fixtures/hardware/drm_egl_probe.py'
-EGL_PROBE_SHA256 = 'd4c3feed8c050eebd250dd666113cf7ee158712681c0e445cf474f9a042d6b07'
-EGL_FRAME_SHA256 = '0874bcce322a1fd4c5adc518624caee24dcef001ea415d0f1e926a3310a9b57c'
+EGL_PROBE_SHA256 = _PROBES_DATA['egl_probe_sha256']
+EGL_FRAME_SHA256 = _PROBES_DATA['egl_frame_sha256']
 EGL_PAYLOAD_BYTES = 16*MIB
 LOCK = ROOT / 'config/images.lock.json'
 QQ_STANDARD_CONTROLLER = {'memory_max': 512*MIB, 'memory_high': 448*MIB, 'tasks_max': 128}
-ARCH_EVIDENCE = ROOT/'artifacts/v008-arch-gpu-20261117-HIiJexUu'
-ARCH_RECOVERY_TXN = 'txna50c6285ae92'
-ARCH_RECOVERY_CID = 'd62e7139aaaae731299992fd19f722dd21c4bec5b1e39245f73542fd84a3088f'
-ARCH_TRANSACTION_SHA = '536d9403ddc5e8e94f2b8a0183aae90c618e825e183a80c89523e3a7b2736b6d'
+ARCH_EVIDENCE = ROOT/_ARCH_DATA['evidence_relpath']
+ARCH_RECOVERY_TXN = _ARCH_DATA['recovery_txn']
+ARCH_RECOVERY_CID = _ARCH_DATA['recovery_cid']
+ARCH_TRANSACTION_SHA = _ARCH_DATA['transaction_sha256']
 ARCH_MAINTENANCE_PHASES = {'replay', 'replay-llvm', 'reconcile'}
-INTEL_RESUME_CID = '9a6c635b14d4e3ea63b6af2f767420ef55a5191011c29c203525f3cd32088b88'
+INTEL_RESUME_CID = _INTEL_DATA['resume_cid']
 INTEL_RESUME_FROM = (FIXTURES['intel'].root.parents[2]
                      /'artifacts/v008-gpu-drm-20261115T183930+0800/intel-create')
 INTEL_RETRY_FROM = INTEL_RESUME_FROM.with_name('intel-resume')
 INTEL_VALIDATOR_RETRY_FROM = INTEL_RESUME_FROM.with_name('intel-resume-utf8')
-INTEL_RETRY_START_ERROR = 'conmon failed: exit status 1'
-AMD_BOOTSTRAP_FROM = Path('/home/agent/v008-gpu-drm-20261115T183930/amd-create-m96')
-AMD_BOOTSTRAP_CID = '2180a83540510175c2d177c0decf0cf852788fbe77d6c6263d98737fd644fa3f'
+INTEL_RETRY_START_ERROR = _INTEL_DATA['retry_start_error']
+AMD_BOOTSTRAP_FROM = Path(_AMD_DATA['bootstrap_from'])
+AMD_BOOTSTRAP_CID = _AMD_DATA['bootstrap_cid']
 AMD_BOOTSTRAP_MARKER = 'amd-bootstrap-recovery-attempt.json'
 V100_A_SETUP_ATTEMPT = V100_INPUT_ROOT/'live-wNFwRB1g/a-create'
 V100_TENSOR_FILES = ('v100_known_answers', 'v100_known_answers.sm70.cubin')
@@ -80,71 +92,50 @@ AMD_DNF_INSTALL_FROM = AMD_BOOTSTRAP_FROM.with_name('amd-package-install')
 AMD_DNF_INSTALL_RETRY_FROM = AMD_BOOTSTRAP_FROM.with_name('amd-package-install-retry')
 AMD_DNF_REFRESH_FROM = AMD_BOOTSTRAP_FROM.with_name('fedora-metadata-refresh')
 AMD_DNF_REFRESH_METALINK = AMD_DNF_REFRESH_FROM/'metalink/metalink-receipt.json'
-def _load_historical_hashes():
-    return json.loads((ROOT / 'fixtures/hardware/historical_guard_hashes.json').read_text(encoding='utf-8'))
-
-
-_HISTORICAL_HASHES = _load_historical_hashes()
 AMD_DNF_INSTALL_RETRY_FAILURE_HASHES = _HISTORICAL_HASHES['AMD_DNF_INSTALL_RETRY_FAILURE_HASHES']
-AMD_DNF_INSTALL_TRANSACTION = 'txn124e64406e4c'
-AMD_DNF_INSTALL_UNCHANGED_INVENTORY = '4fbc88c890ab44ee974f34584be338afd98956bdb78224fc6c8c05b0bb722801'
+AMD_DNF_INSTALL_TRANSACTION = _AMD_DATA['dnf_install_transaction']
+AMD_DNF_INSTALL_UNCHANGED_INVENTORY = _AMD_DATA['dnf_install_unchanged_inventory']
 AMD_DNF_INSTALL_FAILURE_HASHES = _HISTORICAL_HASHES['AMD_DNF_INSTALL_FAILURE_HASHES']
 AMD_DNF_ABORT_FROM = AMD_BOOTSTRAP_FROM.with_name('amd-package-query')
 AMD_DNF_SUCCEEDED_QUERY = AMD_BOOTSTRAP_FROM.with_name('amd-query-memory')
 AMD_DNF_INSTALL_INPUTS = AMD_BOOTSTRAP_FROM.with_name('fedora-install-inputs')
 AMD_DNF_INSTALL_COMMAND = [PYTHON, '-B', str(AMD_DNF_INSTALL_INPUTS/'fedora-install-controller.py')]
-AMD_DNF_INSTALL_CONTROLLER_SHA256 = '3c6a8ed16e312d41d7768d438ab38be6eb5b5644468ead2171f3f5aff2c7b1f5'
+AMD_DNF_INSTALL_CONTROLLER_SHA256 = _AMD_DATA['dnf_install_controller_sha256']
 AMD_DNF_INSTALL_RETRY_INPUTS = AMD_BOOTSTRAP_FROM.with_name('fedora-install-retry-inputs')
 AMD_DNF_INSTALL_RETRY_COMMAND = [PYTHON, '-B', str(AMD_DNF_INSTALL_RETRY_INPUTS/'fedora-install-controller.py')]
-AMD_DNF_INSTALL_RETRY_CONTROLLER_SHA256 = '78219f33b2f1fd6f413cfdcc13072b1f711e4de1cfae9f28e7b1fd97f690e3a1'
+AMD_DNF_INSTALL_RETRY_CONTROLLER_SHA256 = _AMD_DATA['dnf_install_retry_controller_sha256']
 AMD_DNF_INSTALL_REFRESH_INPUTS = AMD_BOOTSTRAP_FROM.with_name('fedora-install-refresh-inputs')
 AMD_DNF_INSTALL_REFRESH_COMMAND = [PYTHON, '-B', str(AMD_DNF_INSTALL_REFRESH_INPUTS/'fedora-install-controller.py')]
-AMD_DNF_INSTALL_REFRESH_CONTROLLER_SHA256 = 'ce8ed4e485dc0bf1c08887e5699043fcb905b35c229c59526dedeede1d7b4dfe'
+AMD_DNF_INSTALL_REFRESH_CONTROLLER_SHA256 = _AMD_DATA['dnf_install_refresh_controller_sha256']
 AMD_DNF_PRIMARY = AMD_BOOTSTRAP_FROM.with_name('fedora-primary-inputs')/'primary-checksums.json'
-AMD_DNF_PRIMARY_SHA256 = '5f7627e03a2ccf2d47c938ade42ada547e5101a4a3701449f384d8d29f4cfdbf'
-AMD_DNF_QUERY_SHA256 = '038b6de3dec18502bf3c3fcb649fc54af5d395a94fa6dffd88102e8db6cc2128'
+AMD_DNF_PRIMARY_SHA256 = _AMD_DATA['dnf_primary_sha256']
+AMD_DNF_QUERY_SHA256 = _AMD_DATA['dnf_query_sha256']
 AMD_DNF_PREFETCH_ORIGINAL = AMD_BOOTSTRAP_FROM.with_name('fedora-package-prefetch')
 AMD_DNF_PREFETCH = AMD_BOOTSTRAP_FROM.with_name('fedora-package-prefetch-continuation')/'result.json'
 AMD_DNF_METALINK = AMD_DNF_PREFETCH_ORIGINAL/'metalink/metalink-receipt.json'
 AMD_DNF_PREFETCH_PREVIOUS_HASHES = _HISTORICAL_HASHES['AMD_DNF_PREFETCH_PREVIOUS_HASHES']
-AMD_DNF_PREFETCH_TIMEOUT = 'one-shot RPM fetch failed: python3-libs-3.14.10-1.fc44.x86_64.rpm (curl 28)'
-AMD_DNF_PREFETCH_REMAINING = {'python3-libs', 'spirv-tools-libs'}
-AMD_DNF_PREFETCH_EXPIRY = 1794751539
-AMD_DNF_PREFETCH_PARTIAL_ID = (64512, 13895499, 33152, 1001, 8420948, 1794749873872066096)
-AMD_DNF_PREFETCH_TIMEOUT_TRANSFER = {
-    'source': 'original-prefetch', 'completed_unix': 1794749873, 'size_header': 428,
-    'size_download': 8420948,
-    'attempt_sha256': '3dd72d01a43e2b86cc1655d0c0e6ba747dbf9dce22ed919eb20ffd41d66b74f8',
-    'curl_sha256': '73167678fa1eaf6dbe498df026813be9a4b923016b9c89a5508a2b7ba1099c07',
-}
+AMD_DNF_PREFETCH_TIMEOUT = _AMD_DATA['dnf_prefetch_timeout']
+AMD_DNF_PREFETCH_REMAINING = set(_AMD_DATA['dnf_prefetch_remaining'])
+AMD_DNF_PREFETCH_EXPIRY = _AMD_DATA['dnf_prefetch_expiry']
+AMD_DNF_PREFETCH_PARTIAL_ID = tuple(_AMD_DATA['dnf_prefetch_partial_id'])
+AMD_DNF_PREFETCH_TIMEOUT_TRANSFER = _AMD_DATA['dnf_prefetch_timeout_transfer']
 AMD_DNF_PAYLOAD = FIXTURES['amd'].shared/'fedora-rpms-20261115a'
-AMD_DNF_MIRRORS = {
-    'fedora': 'https://ftp.fau.de/fedora/linux/releases/44/Everything/x86_64/os/',
-    'updates': 'https://mirror.23m.com/fedora/linux/updates/44/Everything/x86_64/',
-}
-AMD_DNF_CACHE_ROOT = '/var/cache/unifier-fedora-query-continuation-20261115a'
-AMD_DNF_SIGNING_FINGERPRINT = '36f612dcf27f7d1a48a835e4dbfcf71c6d9f90a6'
+AMD_DNF_MIRRORS = _AMD_DATA['dnf_mirrors']
+AMD_DNF_CACHE_ROOT = _AMD_DATA['dnf_cache_root']
+AMD_DNF_SIGNING_FINGERPRINT = _AMD_DATA['dnf_signing_fingerprint']
 AMD_DNF_OFFLINE_OPTIONS = [
     '--cacheonly', '--no-plugins', '--setopt=cachedir='+AMD_DNF_CACHE_ROOT,
     '--setopt=system_cachedir='+AMD_DNF_CACHE_ROOT, '--setopt=gpgcheck=1',
 ]
-AMD_DNF_EXACT_PLAN = {
-    'requests': ['python3-0:3.14.10-1.fc44.x86_64', 'mesa-libgbm-0:26.2.6-1.fc44.x86_64',
-                 'libglvnd-egl-1:1.7.0-9.fc44.x86_64', 'mesa-libEGL-0:26.2.6-1.fc44.x86_64',
-                 'libglvnd-gles-1:1.7.0-9.fc44.x86_64', 'mesa-dri-drivers-0:26.2.6-1.fc44.x86_64'],
-    'download_bytes': 67971267, 'installed_bytes': 274202076,
-    'signed_repository': 'fedora-44: fedora,fedora-cisco-openh264,updates RPM OpenPGP',
-}
+AMD_DNF_EXACT_PLAN = _AMD_DATA['dnf_exact_plan']
 AMD_DNF_ABORT_COMMAND = [PYTHON, str(AMD_BOOTSTRAP_FROM.parent/'fedora-alternate-inputs/fedora-cache-controller.py'),
                          'query', '--allow-updates-alternate']
 AMD_DNF_RETRY_COMMAND = [PYTHON, '-B',
                          str(AMD_BOOTSTRAP_FROM.parent/'fedora-query-continuation-inputs/fedora-cache-controller.py'),
                          'query-continuation']
-AMD_DNF_RETRY_CONTROLLER_SHA256 = '22335a8d9e07d2f704b8dee09c39beaefb1d6ffeda1451ba61a47e2323872f52'
+AMD_DNF_RETRY_CONTROLLER_SHA256 = _AMD_DATA['dnf_retry_controller_sha256']
 AMD_DNF_LIBRARIES = _HISTORICAL_HASHES['AMD_DNF_LIBRARIES']
-AMD_DNF_BINDING = {'environment_id': 'fedora44',
-                   'environment_uuid': 'a1e18eb1-72f6-4d99-8178-a4c88cb0e213',
-                   'generation': 1, 'container_id': AMD_BOOTSTRAP_CID}
+AMD_DNF_BINDING = _AMD_DATA['dnf_binding']
 AMD_DNF_RETRY_MARKER = 'amd-dnf-memory-retry-attempt.json'
 AMD_DNF_INSTALL_MARKER = 'amd-dnf-offline-install-attempt.json'
 AMD_DNF_INSTALL_RETRY_MARKER = 'amd-dnf-offline-install-retry-attempt.json'
@@ -157,21 +148,15 @@ INTEL_RECOVER_FROM = INTEL_RESUME_FROM.with_name('intel-package-install')
 INTEL_REPAIR_FROM = INTEL_RECOVER_FROM.with_name('intel-native-repair')
 INTEL_RECONCILIATION = INTEL_REPAIR_FROM.with_name('intel-native-repair-reconciliation.json')
 INTEL_REPAIR_CONTROLLER = INTEL_RECOVER_FROM.with_name('intel-native-repair-controller.py')
-INTEL_REPAIR_CONTROLLER_SHA256 = '202cc5fc48f2174c9349a7a6894b4093149bcc128375dc0da2284f374ce22f57'
+INTEL_REPAIR_CONTROLLER_SHA256 = _INTEL_DATA['repair_controller_sha256']
 INTEL_REPAIR_PLAN = INTEL_RECOVER_FROM.with_name('intel-package-query')/'result.json'
-INTEL_RECOVER_TRANSACTION = 'txne70ac1f03324'
-INTEL_RECOVER_BINDING = {'environment_id': 'debian13',
-                         'environment_uuid': 'fe835ffd-31cb-4397-94af-57bc5f65941d',
-                         'generation': 1, 'container_id': INTEL_RESUME_CID}
-INTEL_REPAIR_ARCHIVE = '/var/cache/apt/archives/libllvm19_1%3a19.1.7-3+b1_amd64.deb'
-INTEL_OPTIONAL_RECOMMENDATION = {'name': 'libgpm2', 'version': '1.20.7-11+b2', 'arch': 'amd64',
-                                'recommended_by': 'libncursesw6'}
-INTEL_REPAIR_SIZE = 25978316
-INTEL_REPAIR_SHA256 = 'db0d614d61345ca710fb73e75105f1ec6e38898fa7b3aa99fa7eb7d8b0a11d57'
-INTEL_REPAIR_REQUESTS = [
-    'python3=3.13.5-1', 'libgbm1=25.0.7-2+deb13u1', 'libegl1=1.7.0-1+b2',
-    'libegl-mesa0=25.0.7-2+deb13u1', 'libgles2=1.7.0-1+b2', 'libgl1-mesa-dri=25.0.7-2+deb13u1',
-]
+INTEL_RECOVER_TRANSACTION = _INTEL_DATA['recover_transaction']
+INTEL_RECOVER_BINDING = _INTEL_DATA['recover_binding']
+INTEL_REPAIR_ARCHIVE = _INTEL_DATA['repair_archive']
+INTEL_OPTIONAL_RECOMMENDATION = _INTEL_DATA['optional_recommendation']
+INTEL_REPAIR_SIZE = _INTEL_DATA['repair_size']
+INTEL_REPAIR_SHA256 = _INTEL_DATA['repair_sha256']
+INTEL_REPAIR_REQUESTS = _INTEL_DATA['repair_requests']
 INTEL_REPAIR_STEPS = {
     'unpack': ['dpkg', '--unpack', INTEL_REPAIR_ARCHIVE],
     'finish-cached-install': ['apt-get', '--no-download', '--no-remove', '--fix-broken',
@@ -559,7 +544,7 @@ def register_intent(path, evidence):
         os.fsync(stream.fileno())
 
 
-class HardwareAttempt:
+class HardwareAttempt(hardware_historical_replay.HardwareHistoricalReplayMixin):
     tasks = {'aggregate': 256, 'guest': 128}
     entry = ENTRY
 
@@ -740,771 +725,15 @@ class HardwareAttempt:
             raise RuntimeError('Arch package plan belongs to another GPU fixture')
         return plan
 
-    def verify_resume_provenance(self, current):
-        old = INTEL_RESUME_FROM
-        cid = INTEL_RESUME_CID
-        fixture = self.fixture
-        owned_directory(old, private=True)
-        for name in ('abort.json', 'start-intent.json', 'live-binding.json', 'official-binding.json'):
-            absent(old/name)
-        absent(self.resume_marker())
-        absent(self.binding_path)
-        absent(self.record_path)
-        absent(fixture.root/'.lab/leases'/(fixture.env_id+'.json'))
-        old_spec = bound_read(old/'spec.json')
-        original = bound_read(self.once)
-        if (validate_spec(old_spec) != fixture or old_spec['phase'] != 'create'
-                or original.get('attempt') != str(old) or original.get('fixture') != 'intel'
-                or not reuse.same_execution(original.get('owner'), bound_read(old/'command-identity.json'))):
-            raise RuntimeError('original create intent is not bound to the approved Intel attempt')
-        intent = bound_read(old/'create-intent.json')
-        event = bound_read(old/'create-event.json')
-        observed_events = [json.loads(line) for line in bound_bytes(old/'events.jsonl').splitlines()]
-        command = bound_read(old/'command-result.json')
-        receipt = bound_read(old/'receipt.json')
-        if (bound_read(old/'created-container.json') != {'cid': cid}
-                or intent.get('argv') != fixture_create_argv(fixture, self.hooks, fixture_create_spec(fixture))
-                or observed_events != [event] or event.get('ID') != cid or event.get('Name') != fixture.name
-                or event.get('Image') != fixture.reference or event.get('Status') != 'create'
-                or event.get('Type') != 'container' or not matches_labels(fixture, event.get('Attributes'))
-                or not intent['at_ns'] <= event['timeNano'] <= command['at']*1_000_000_000
-                or command.get('exit_code') != 2 or receipt.get('reason') is not None
-                or receipt.get('command_result') != command
-                or receipt.get('cleanup', {}).get('status') != 'NO_START'
-                or bound_read(old/'rescue.json').get('status') != 'NO_START'
-                or bound_bytes(old/'command.log').strip()
-                    != b'container identity or image differs from the approved fixture'):
-            raise RuntimeError('original creation evidence is incomplete or indicates an unauthorized recovery')
-        before = bound_read(old/'non-target-before.json')
-        after = bound_read(old/'native-after.json')
-        untouched = {'Status': 'created', 'Running': False, 'Pid': 0,
-                     'StartedAt': '0001-01-01T00:00:00Z', 'FinishedAt': '0001-01-01T00:00:00Z',
-                     'ExitCode': 0, 'OOMKilled': False, 'Restarting': False}
-        if (cid in before or after.get(cid) != {'name': fixture.name, 'state': untouched, 'labels': fixture.labels}
-                or {key: value for key, value in after.items() if key != cid} != before or current != after):
-            raise RuntimeError('target was started or non-target state differs from the original attempt')
-        proof = {'cid': cid, 'original_attempt': str(old), 'original_create_event': event,
-                 'original_command': command}
-        if 'retry_from' in self.spec:
-            proof['locale_retry'] = self.verify_locale_retry(current, proof)
-        if 'validator_retry_from' in self.spec:
-            proof['validator_retry'] = self.verify_validator_retry(current, proof)
-        return proof
-
-    def resume_marker(self):
-        if 'validator_retry_from' in self.spec:
-            return self.base/'resume-environment-retry-attempt.json'
-        name = 'resume-locale-retry-attempt.json' if 'retry_from' in self.spec else 'resume-attempt.json'
-        return self.base/name
-
-    def verify_locale_retry(self, current, initial_proof):
-        failed = INTEL_RETRY_FROM
-        owned_directory(failed, private=True)
-        for name in ('abort.json', 'live-binding.json', 'official-binding.json', 'create-intent.json'):
-            absent(failed/name)
-        spec = bound_read(failed/'spec.json')
-        marker = bound_read(self.base/'resume-attempt.json')
-        command = bound_read(failed/'command-result.json')
-        receipt = bound_read(failed/'receipt.json')
-        start = bound_read(failed/'start-intent.json')
-        log = (
-            'podman start failed: conmon: option parsing failed: Invalid byte sequence in conversion input\n'
-            f'Error: unable to start container "{INTEL_RESUME_CID}": {INTEL_RETRY_START_ERROR}'
-        )
-        before = start.get('before', {})
-        if (validate_spec(spec) != self.fixture or spec['phase'] != 'resume' or 'retry_from' in spec
-                or marker.get('attempt') != str(failed)
-                or marker.get('original_attempt') != str(INTEL_RESUME_FROM)
-                or marker.get('cid') != INTEL_RESUME_CID
-                or not reuse.same_execution(marker.get('owner'), bound_read(failed/'command-identity.json'))
-                or bound_read(failed/'resume-proof.json') != initial_proof
-                or start.get('cid') != INTEL_RESUME_CID or start['at_ns'] > command['at']*1_000_000_000
-                or before.get('Status') != 'created' or before.get('Running') is not False
-                or before.get('Pid') != 0 or before.get('Error') != ''
-                or before.get('StartedAt') != '0001-01-01T00:00:00Z'
-                or before.get('FinishedAt') != '0001-01-01T00:00:00Z'
-                or command.get('exit_code') != 2 or receipt.get('reason') is not None
-                or receipt.get('command_result') != command
-                or receipt.get('cleanup', {}).get('status') != 'NO_START'
-                or bound_read(failed/'rescue.json').get('status') != 'NO_START'
-                or bound_bytes(failed/'events.jsonl').strip()
-                or bound_bytes(failed/'command.log').decode('utf-8').strip() != log
-                or bound_read(failed/'non-target-before.json') != current
-                or bound_read(failed/'native-after.json') != current):
-            raise RuntimeError('Intel retry requires the recorded no-start conmon locale failure')
-        return {'attempt': str(failed), 'command': command, 'start_intent_at_ns': start['at_ns'],
-                'expected_error': INTEL_RETRY_START_ERROR}
-
-    def verify_validator_retry(self, current, locale_retry_proof):
-        failed = INTEL_VALIDATOR_RETRY_FROM
-        owned_directory(failed, private=True)
-        for name in ('abort.json', 'start-intent.json', 'live-binding.json', 'official-binding.json',
-                     'create-intent.json', 'created-container.json'):
-            absent(failed/name)
-        spec = bound_read(failed/'spec.json')
-        marker = bound_read(self.base/'resume-locale-retry-attempt.json')
-        command = bound_read(failed/'command-result.json')
-        receipt = bound_read(failed/'receipt.json')
-        cleanup = receipt.get('cleanup', {})
-        worker = cleanup.get('worker_final', {})
-        if (validate_spec(spec) != self.fixture or spec['phase'] != 'resume'
-                or spec.get('retry_from') != str(INTEL_RETRY_FROM) or 'validator_retry_from' in spec
-                or marker.get('attempt') != str(failed)
-                or marker.get('original_attempt') != str(INTEL_RESUME_FROM)
-                or marker.get('cid') != INTEL_RESUME_CID
-                or not reuse.same_execution(marker.get('owner'), bound_read(failed/'command-identity.json'))
-                or bound_read(failed/'resume-proof.json') != locale_retry_proof
-                or command.get('exit_code') != 2 or receipt.get('reason') is not None
-                or receipt.get('command_result') != command or cleanup.get('status') != 'NO_START'
-                or worker.get('MainPID') != '0' or worker.get('ControlGroup') != ''
-                or bound_read(failed/'cleanup.json') != cleanup or bound_read(failed/'rescue.json') != cleanup
-                or bound_bytes(failed/'events.jsonl').strip()
-                or bound_bytes(failed/'command.log').strip() != b'resume-create environment differs from the cached image'
-                or bound_read(failed/'non-target-before.json') != current
-                or bound_read(failed/'native-after.json') != current):
-            raise RuntimeError('Intel validator retry requires the recorded pre-start environment failure')
-        return {'attempt': str(failed), 'command': command}
-
-    def verify_amd_bootstrap_provenance(self, current):
-        old = AMD_BOOTSTRAP_FROM
-        cid = AMD_BOOTSTRAP_CID
-        f = self.fixture
-        owned_directory(old, private=True)
-        for path in (self.base/AMD_BOOTSTRAP_MARKER, self.binding_path, self.record_path,
-                     EnvironmentStore(f.root).inventory_path(f.env_id),
-                     f.root/'.lab/leases'/(f.env_id+'.json'),
-                     old/'official-binding.json', old/'create-event.json'):
-            absent(path)
-        store = EnvironmentStore(f.root)
-        if store.transactions_for(f.env_id) or store.launches_for(f.env_id):
-            raise RuntimeError('AMD bootstrap already has package or launch history')
-        spec = bound_read(old/'spec.json')
-        once = bound_read(self.once)
-        create = bound_read(old/'create-intent.json')
-        start = bound_read(old/'start-intent.json')
-        abort = bound_read(old/'abort.json')
-        command = bound_read(old/'command-result.json')
-        receipt = bound_read(old/'receipt.json')
-        clean = bound_read(old/'cleanup.json')
-        live = bound_read(old/'live-binding.json')
-        ready = bound_read(old/'ready.json')
-        old_before = bound_read(old/'non-target-before.json')
-        old_after = bound_read(old/'native-after.json')
-        stopped = clean.get('state', {})
-        worker = clean.get('worker_final', {})
-        aggregate = ready['aggregate']
-        former = start['before']
-        if (validate_spec(spec) != f or spec['phase'] != 'create'
-                or self.spec['acl_guard_unit'] == spec['acl_guard_unit'] or self.spec['unit'] == spec['unit']
-                or once.get('attempt') != str(old) or once.get('fixture') != 'amd'
-                or not reuse.same_execution(once.get('owner'), bound_read(old/'command-identity.json'))
-                or create.get('argv') != fixture_create_argv(f, self.hooks, fixture_create_spec(f))
-                or bound_read(old/'created-container.json') != {'cid': cid} or start.get('cid') != cid
-                or former.get('Status') != 'created' or former.get('Running') is not False
-                or former.get('Pid') != 0 or former.get('StartedAt') != '0001-01-01T00:00:00Z'
-                or former.get('FinishedAt') != '0001-01-01T00:00:00Z'
-                or abort.get('reason') != 'unexpected create event: '+cid
-                or receipt.get('reason') != abort['reason'] or receipt.get('cleanup') != clean
-                or receipt.get('command_result') != command or command.get('exit_code') != 2
-                or bound_bytes(old/'command.log').strip() != b'cannot bind a stopped execution'
-                or bound_read(old/'rescue.json') != clean or clean.get('status') != 'STOPPED'
-                or clean.get('cid') != cid or worker.get('MainPID') != '0' or worker.get('ControlGroup') != ''
-                or stopped.get('Status') != 'exited' or stopped.get('Running') is not False
-                or stopped.get('Pid') != 0 or stopped.get('ExitCode') != 143
-                or stopped.get('OOMKilled') is not False or stopped.get('StoppedByUser') is not True
-                or live.get('cid') != cid or live.get('coverage_verified') is not True
-                or live.get('started_at') != stopped.get('StartedAt')
-                or live['init']['boot_id'] != reuse.process(os.getpid())['boot_id']
-                or live['scope'].get('Id') != 'libpod-'+cid+'.scope'
-                or not live['scope'].get('InvocationID')
-                or not reuse.under(live['init']['cgroup'], live['scope']['ControlGroup'])
-                or not reuse.under(live['init']['cgroup'], aggregate)
-                or not reuse.under(live['conmon']['cgroup'], aggregate)
-                or live['guest_limits'].get('memory.max') != 384*MIB
-                or live['guest_limits'].get('memory.swap.max') != 128*MIB
-                or live['guest_limits'].get('pids.max') != 128
-                or bound_read(old/'guest-device.json') != {'mapping': ['0', '1001', '1'], 'rdev': os.makedev(226, 128)}
-                or bound_read(old/'image-before.json') != bound_read(self.out/'image-before.json')
-                or bound_read(old/'device-before.json') != observe_device(f)
-                or current != old_after or cid in old_before or cid not in current
-                or current[cid]['name'] != f.name or not matches_labels(f, current[cid]['labels'])
-                or {key: value for key, value in old_after.items() if key != cid} != old_before
-                or any(current[cid]['state'].get(key) != stopped.get(key)
-                       for key in ('Status', 'Running', 'Pid', 'StartedAt', 'FinishedAt', 'ExitCode', 'OOMKilled'))):
-            raise RuntimeError('AMD bootstrap provenance or original stopped execution differs')
-        old_events = [json.loads(line) for line in bound_bytes(old/'events.jsonl').splitlines()]
-        since = bound_read(old/'event-since.json')['since']
-        if since != '2026-11-15T12:11:52Z':
-            raise RuntimeError('AMD bootstrap event selection differs from the original attempt')
-        raw = reuse.call(['podman', 'events', '--stream=false', '--since', since,
-                          '--filter', 'type=container', '--filter', 'container='+cid,
-                          '--format', 'json'], timeout=10)
-        if len(raw) > 65536:
-            raise RuntimeError('AMD bootstrap native history exceeds its bound')
-        history = [json.loads(line) for line in raw.splitlines()]
-        validate_amd_bootstrap_history(f, cid, old_events, history, create_intent=create['at_ns'],
-                                       start_intent=start['at_ns'], aborted=int(abort['at']*1_000_000_000),
-                                       stopped=stopped, command_end=int(command['at']*1_000_000_000))
-        return {'cid': cid, 'original_attempt': str(old), 'native_history': history,
-                'stopped': stopped, 'abort': abort, 'old_init': live['init']}
-
     def pending_transactions(self):
         service = self.service()
         record = bound_read(self.record_path)
         return record, service._pending_package_transactions(self.fixture.env_id)
 
-    def verify_arch_maintenance(self, observed):
-        phase = self.phase
-        controller = Path(self.spec['command'][1])
-        previous = ARCH_EVIDENCE/'install-graphics'
-        abort = bound_read(previous/'receipt.json')
-        txn = self.fixture.root/'.lab/state/transactions'/(ARCH_RECOVERY_TXN+'.json')
-        transaction = bound_bytes(txn)
-        if (self.out != ARCH_EVIDENCE/('recovery-'+phase)
-                or hashlib.sha256(bound_bytes(controller)).hexdigest() != self.spec['controller_sha256']
-                or hashlib.sha256(transaction).hexdigest() != ARCH_TRANSACTION_SHA
-                or self.active_config()['cid'] != ARCH_RECOVERY_CID
-                or binding_for(bound_read(self.record_path)) != json.loads(transaction)['environment_binding']
-                or abort.get('reason') != 'GUEST_INVALID_HARD_LIMIT'
-                or abort.get('cleanup', {}).get('cid') != ARCH_RECOVERY_CID
-                or abort['cleanup'].get('status') != 'STOPPED'):
-            raise RuntimeError('Arch maintenance provenance differs from the approved interruption')
-        prior = abort
-        if phase == 'replay-llvm':
-            earlier = ARCH_EVIDENCE/'recovery-replay'
-            prior = bound_read(earlier/'receipt.json')
-            result = bound_read(earlier/'result.json')
-            if (prior.get('reason') is not None or (prior.get('command_result') or {}).get('exit_code') != 1
-                    or result.get('cid') != ARCH_RECOVERY_CID
-                    or 'llvm-libs-23.1.1-1/desc: No such file' not in result.get('error', '')
-                    or os.path.lexists(earlier/'lock-move-intent.json')):
-                raise RuntimeError('LLVM isolation requires the exact stopped pre-lock failure')
-        if phase == 'reconcile':
-            earlier = ARCH_EVIDENCE/'recovery-replay-llvm'
-            prior = bound_read(earlier/'receipt.json')
-            result = bound_read(earlier/'result.json')
-            if (prior.get('reason') is not None or (prior.get('command_result') or {}).get('exit_code') != 0
-                    or result.get('status') != 'PASS' or result.get('cid') != ARCH_RECOVERY_CID):
-                raise RuntimeError('Arch reconciliation requires a verified native replay')
-        proof = prior['cleanup']['state']
-        if (prior['cleanup']['cid'] != ARCH_RECOVERY_CID or observed.get('Running') or observed.get('Pid') != 0
-                or any(observed.get(key) != proof.get(key) for key in ('Status', 'StartedAt', 'FinishedAt'))):
-            raise RuntimeError('Arch stopped execution changed since the recovery evidence')
-
     def require_clean_packages(self):
         record, pending = self.pending_transactions()
         if record.get('package_recovery_required') or pending:
             raise RuntimeError('formal package recovery is required before prepare or GPU')
-
-    def verify_amd_dnf_retry(self, current):
-        original = AMD_DNF_ABORT_FROM
-        cid = AMD_BOOTSTRAP_CID
-        owned_directory(original, private=True)
-        absent(self.base/AMD_DNF_RETRY_MARKER)
-        if hashlib.sha256(bound_bytes(Path(AMD_DNF_RETRY_COMMAND[2]))).hexdigest() != AMD_DNF_RETRY_CONTROLLER_SHA256:
-            raise RuntimeError('AMD DNF retry controller differs from the reviewed source')
-        record = bound_read(self.record_path)
-        store = EnvironmentStore(self.fixture.root)
-        if (binding_for(record) != AMD_DNF_BINDING or store.transactions_for(self.fixture.env_id)
-                or store.launches_for(self.fixture.env_id) or record.get('package_recovery_required')):
-            raise RuntimeError('AMD DNF retry requires the exact unchanged fixture without package or launch history')
-        spec = bound_read(original/'spec.json')
-        abort = bound_read(original/'abort.json')
-        receipt = bound_read(original/'receipt.json')
-        cleanup = bound_read(original/'cleanup.json')
-        command = bound_read(original/'command-result.json')
-        live = bound_read(original/'live-binding.json')
-        old_before = bound_read(original/'non-target-before.json')
-        old_after = bound_read(original/'native-after.json')
-        stopped = cleanup.get('state', {})
-        worker = cleanup.get('worker_final', {})
-        if (validate_spec(spec) != self.fixture or spec['phase'] != 'prepare'
-                or spec.get('command') != AMD_DNF_ABORT_COMMAND or 'guest_profile' in spec
-                or self.spec['unit'] == spec['unit'] or self.spec['acl_guard_unit'] == spec['acl_guard_unit']
-                or abort.get('reason') != 'GUEST_INVALID_HARD_LIMIT' or receipt.get('reason') != abort['reason']
-                or command.get('exit_code') != 1 or receipt.get('command_result') != command
-                or cleanup.get('status') != 'STOPPED' or cleanup.get('cid') != cid
-                or receipt.get('cleanup') != cleanup or bound_read(original/'rescue.json') != cleanup
-                or stopped.get('Status') != 'exited' or stopped.get('Running') is not False
-                or stopped.get('Pid') != 0 or stopped.get('OOMKilled') is not False
-                or worker.get('MainPID') != '0' or worker.get('ControlGroup') != ''
-                or live.get('cid') != cid or live.get('coverage_verified') is not True
-                or live.get('started_at') != stopped.get('StartedAt')
-                or live['init']['boot_id'] != reuse.process(os.getpid())['boot_id']
-                or current != old_after or cid not in current
-                or any(current[cid]['state'].get(key) != stopped.get(key)
-                       for key in ('StartedAt', 'FinishedAt', 'Running', 'Pid', 'Status'))
-                or {key: value for key, value in old_after.items() if key != cid}
-                   != {key: value for key, value in old_before.items() if key != cid}):
-            raise RuntimeError('AMD DNF retry does not match the recorded stopped hard-limit attempt')
-        amd_dnf_effective_limits(live['guest_limits'], live['scope']['ControlGroup'])
-        result = bound_read(original/'result.json')
-        rows = result['commands']
-        imports = [row for row in rows if row.get('label') == 'import-verified-cache']
-        solvers = [row for row in rows if row.get('label') == 'dnf-solver']
-        manifest = bound_bytes(original/'03-import-verified-cache.stdout')
-        files = [line.split() for line in manifest.decode('ascii').splitlines()]
-        if (result.get('fixture') != 'amd' or result.get('mode') != 'query'
-                or result.get('cid') != cid or result.get('status') != 'INVALID'
-                or len(imports) != 1 or imports[0].get('exit_code') != 0
-                or imports[0].get('stdout_bytes') != len(manifest)
-                or len(files) != 12 or any(len(fields) != 3 or not fields[1].isdigit()
-                                          or not CID.fullmatch(fields[2]) for fields in files)
-                or len({fields[0] for fields in files}) != 12
-                or sum(int(fields[1]) for fields in files) != 49794425
-                or result.get('stage_marker_sha256')
-                    != 'e60461a1eb726cd527e418d7cf5dd700d6440c87890ddde3b930a8d4c73ca7a6'
-                or len(solvers) != 1 or solvers[0].get('exit_code') != 137
-                or '--cacheonly' not in solvers[0].get('argv', [])
-                or '--assumeno' not in solvers[0].get('argv', [])):
-            raise RuntimeError('AMD DNF retry requires the verified cache import and original bounded solver abort')
-        return {'original': str(original), 'binding': AMD_DNF_BINDING,
-                'before': live['guest_limits'], 'stopped': stopped,
-                'cache_import_sha256': hashlib.sha256(manifest).hexdigest(),
-                'original_abort_sha256': hashlib.sha256(bound_bytes(original/'abort.json')).hexdigest()}
-
-    def claim_amd_dnf_retry(self):
-        proof = bound_read(self.out/'amd-dnf-retry-before.json')
-        if self.check_preconditions() != bound_read(self.out/'non-target-before.json'):
-            raise RuntimeError('AMD native inventory changed before the one permitted retry')
-        register_intent(self.base/AMD_DNF_RETRY_MARKER,
-                        {'attempt': str(self.out), 'binding': AMD_DNF_BINDING,
-                         'original_abort_sha256': proof['original_abort_sha256'],
-                         'owner': reuse.process(os.getpid())})
-
-    def verify_amd_install_query(self, current):
-        source = AMD_DNF_SUCCEEDED_QUERY
-        owned_directory(source, private=True)
-        profile = self.spec.get('guest_profile')
-        retry = profile != AMD_DNF_INSTALL_PROFILE
-        absent(self.base/amd_install_marker(profile))
-        absent(source/'abort.json')
-        record = bound_read(self.record_path)
-        store = EnvironmentStore(self.fixture.root)
-        transactions = store.transactions_for(self.fixture.env_id)
-        if (binding_for(record) != AMD_DNF_BINDING
-                or [txn['id'] for txn in transactions] != ([AMD_DNF_INSTALL_TRANSACTION] if retry else [])
-                or store.launches_for(self.fixture.env_id) or record.get('package_recovery_required')):
-            raise RuntimeError('AMD install requires the unchanged fixture without transaction or launch history')
-        if retry:
-            if profile == AMD_DNF_INSTALL_REFRESH_PROFILE:
-                current = self.verify_amd_install_refresh(current)
-            self.verify_amd_install_retry(current, record, transactions[0])
-            current = bound_read(AMD_DNF_INSTALL_FROM/'non-target-before.json')
-        spec = bound_read(source/'spec.json')
-        command = bound_read(source/'command-result.json')
-        receipt = bound_read(source/'receipt.json')
-        stopped = bound_read(source/'cleanup.json')
-        stopped_state = stopped['state']
-        after = bound_read(source/'amd-guest-memory-after.json')
-        marker = bound_read(self.base/AMD_DNF_RETRY_MARKER)
-        if (validate_spec(spec) != self.fixture or spec.get('guest_profile') != AMD_DNF_PROFILE
-                or spec.get('unit') == self.spec['unit'] or spec.get('acl_guard_unit') == self.spec['acl_guard_unit']
-                or marker.get('attempt') != str(source) or marker.get('binding') != AMD_DNF_BINDING
-                or not (AMD_DNF_ABORT_FROM/'abort.json').is_file()
-                or marker.get('original_abort_sha256')
-                    != hashlib.sha256(bound_bytes(AMD_DNF_ABORT_FROM/'abort.json')).hexdigest()
-                or command.get('exit_code') != 0 or receipt.get('reason') is not None
-                or receipt.get('command_result') != command or receipt.get('cleanup') != stopped
-                or stopped.get('status') != 'STOPPED' or stopped.get('cid') != AMD_BOOTSTRAP_CID
-                or stopped_state.get('Running') is not False or stopped_state.get('Pid') != 0
-                or stopped['worker_final'].get('MainPID') != '0'
-                or stopped['worker_final'].get('ControlGroup') != ''
-                or after.get('cid') != AMD_BOOTSTRAP_CID or after.get('transient_scope_gone') is not True
-                or after.get('saved_memory') != 384*MIB or after.get('saved_memory_swap') != 512*MIB
-                or after['state'].get('StartedAt') != stopped_state.get('StartedAt')
-                or after['state'].get('FinishedAt') != stopped_state.get('FinishedAt')
-                or current != bound_read(source/'native-after.json') or AMD_BOOTSTRAP_CID not in current
-                or any(current[AMD_BOOTSTRAP_CID]['state'].get(key) != stopped_state.get(key)
-                       for key in ('StartedAt', 'FinishedAt', 'Running', 'Pid', 'Status'))):
-            raise RuntimeError('AMD install does not match the successful stopped query')
-        raw = bound_bytes(source/'result.json')
-        query = json.loads(raw)
-        if (query.get('cid') != AMD_BOOTSTRAP_CID or query.get('status') != 'PASS'
-                or query.get('mode') != 'query-continuation' or query.get('formal_stop') != 'STOPPED'
-                or query.get('snapshot_policy') != 'archived-offline-query-only'
-                or query.get('install_eligible') is not False
-                or query['plan'].get('package_plan') != AMD_DNF_EXACT_PLAN
-                or len(query['plan'].get('closure', [])) != 28):
-            raise RuntimeError('AMD query plan does not match the fixed installation closure')
-        digest = hashlib.sha256(raw).hexdigest()
-        if digest != AMD_DNF_QUERY_SHA256:
-            raise RuntimeError('AMD successful query result differs from the reviewed bytes')
-        return query, digest
-
-    def verify_amd_install_inputs(self, query, digest, current):
-        profile = self.spec.get('guest_profile')
-        command, controller_sha = amd_install_controller(profile)
-        controller = Path(command[2])
-        for directory in (controller.parent, AMD_DNF_PRIMARY.parent, AMD_DNF_PREFETCH.parent,
-                          AMD_DNF_METALINK.parent, AMD_DNF_PAYLOAD):
-            owned_directory(directory, private=True)
-        if hashlib.sha256(bound_bytes(controller)).hexdigest() != controller_sha:
-            raise RuntimeError('AMD offline installer differs from the reviewed controller')
-        primary_raw = bound_bytes(AMD_DNF_PRIMARY)
-        prefetch_raw = bound_bytes(AMD_DNF_PREFETCH)
-        metalink_raw = bound_bytes(AMD_DNF_METALINK)
-        verify_amd_host_prefetch_exit(AMD_DNF_PREFETCH.parent, 0, current)
-        verify_amd_host_prefetch_exit(AMD_DNF_PREFETCH_ORIGINAL, 1, current)
-        now = time.time()
-        historical_at = None
-        if profile == AMD_DNF_INSTALL_REFRESH_PROFILE:
-            historical_at = bound_read(AMD_DNF_PREFETCH.parent/'command-result.json')['at']
-        proof = validate_amd_package_receipts(
-            query, digest, primary_raw, prefetch_raw, metalink_raw, now, historical_at=historical_at)
-        verify_amd_prefetch_continuation(json.loads(prefetch_raw))
-        verify_amd_fresh_metalinks(json.loads(metalink_raw), proof, self.fixture.shared,
-                                  now if historical_at is None else historical_at)
-        for row in proof['packages']:
-            path = Path(row['file'])
-            owned_directory(path.parent, private=True)
-            file = path.lstat()
-            if (not stat.S_ISREG(file.st_mode) or file.st_uid != self.fixture.uid
-                    or file.st_mode & 0o022 or file.st_size != row['download_bytes']):
-                raise RuntimeError('AMD prefetched RPM file type, owner or size differs')
-        return proof
-
-    def verify_amd_install_refresh(self, current):
-        source = AMD_DNF_INSTALL_RETRY_FROM
-        owned_directory(source, private=True)
-        for name in ('abort.json', 'amd-offline-install-ready.json', 'package-transaction.json',
-                     'admitted-package-step-0.json'):
-            absent(source/name)
-        receipts = {}
-        for name, digest in AMD_DNF_INSTALL_RETRY_FAILURE_HASHES.items():
-            raw = bound_bytes(source/name)
-            if hashlib.sha256(raw).hexdigest() != digest:
-                raise RuntimeError('AMD no-submission attempt evidence changed: '+name)
-            if name.endswith('.json'):
-                receipts[name] = json.loads(raw)
-        result, spec = receipts['result.json'], receipts['spec.json']
-        command, receipt, cleanup = (receipts[name] for name in
-                                     ('command-result.json', 'receipt.json', 'cleanup.json'))
-        previous = receipts['non-target-before.json']
-        memory_after = receipts['amd-guest-memory-after.json']
-        before = receipts['amd-offline-install-before.json']
-        marker = bound_read(self.base/AMD_DNF_INSTALL_RETRY_MARKER)
-        phases = [(row['label'], row['exit_code']) for row in result['commands']]
-        expected_phases = [
-            ('cache-allocated-before', 0), ('dnf-main', 0), ('dnf-repos', 0),
-            ('import-tools', 0), ('rpm-trusted-key', 0), ('verify-cached-rpms', 0),
-            ('rpm-signatures', 0), ('dnf-repos', 0), ('dnf-solver', 1),
-            ('rpm-inventory', 0), ('dnf-package-sizes', 0),
-        ]
-        if (result.get('status') != 'FAIL' or result.get('formal_stop') != 'STOPPED'
-                or result.get('recovery_required') is not False or result.get('cid') != AMD_BOOTSTRAP_CID
-                or 'transaction' in result or result.get('error') != {
-                    'type': 'RuntimeError',
-                    'detail': 'insufficient remaining AMD phase or snapshot time for formal installation'}
-                or result.get('plan') != bound_read(AMD_DNF_SUCCEEDED_QUERY/'result.json')['plan']
-                or phases != expected_phases or any('--setopt=gpgcheck=1' not in result['commands'][i]['argv']
-                                                   for i in (1, 2, 7, 8, 10))
-                or spec.get('guest_profile') != AMD_DNF_INSTALL_RETRY_PROFILE
-                or spec.get('unit') == self.spec['unit'] or spec.get('acl_guard_unit') == self.spec['acl_guard_unit']
-                or marker.get('attempt') != str(source) or marker.get('binding') != AMD_DNF_BINDING
-                or marker.get('prefetch_sha256') != before.get('prefetch_sha256')
-                or command.get('exit_code') != 1 or receipt.get('reason') is not None
-                or not 0 < before['valid_until_unix']-command['at'] < 150
-                or receipt.get('command_result') != command or receipt.get('cleanup') != cleanup
-                or receipts['rescue.json'] != cleanup or cleanup.get('status') != 'STOPPED'
-                or cleanup.get('cid') != AMD_BOOTSTRAP_CID or cleanup['worker_final'].get('MainPID') != '0'
-                or cleanup['worker_final'].get('ControlGroup') != ''
-                or memory_after.get('cid') != AMD_BOOTSTRAP_CID or memory_after.get('transient_scope_gone') is not True
-                or memory_after.get('saved_memory') != 384*MIB or memory_after.get('saved_memory_swap') != 512*MIB
-                or current != receipts['native-after.json'] or current.keys() != previous.keys()
-                or any(current[key] != previous[key] for key in current if key != AMD_BOOTSTRAP_CID)
-                or any(current[AMD_BOOTSTRAP_CID]['state'][key] != cleanup['state'][key]
-                       or cleanup['state'][key] != memory_after['state'][key]
-                       for key in ('StartedAt', 'FinishedAt', 'Status', 'Running', 'Pid'))):
-            raise RuntimeError('AMD refresh requires the stopped retry that reached the pre-submit time gate only')
-        return previous
-
-    def verify_amd_refreshed_inputs(self, history, current):
-        verify_amd_host_prefetch_exit(AMD_DNF_REFRESH_FROM, 0, current)
-        owned_directory(AMD_DNF_REFRESH_METALINK.parent, private=True)
-        raw = bound_bytes(AMD_DNF_REFRESH_FROM/'result.json')
-        metalink_raw = bound_bytes(AMD_DNF_REFRESH_METALINK)
-        report, metalink = json.loads(raw), json.loads(metalink_raw)
-        now = time.time()
-        old_packages = bound_read(AMD_DNF_PREFETCH)['packages']
-        cutoff = bound_read(AMD_DNF_INSTALL_RETRY_FROM/'command-result.json')['at']
-        expiry = validate_amd_refresh_receipt(report, metalink, metalink_raw, history, old_packages, cutoff, now)
-        verify_amd_fresh_metalinks(metalink, history, self.fixture.shared, now,
-                                  source=AMD_DNF_REFRESH_METALINK.parent, ttl=1200,
-                                  allow_primary_updates=True)
-        observed_headers = 0
-        for repo, row in metalink['repos'].items():
-            transport = bound_read(AMD_DNF_REFRESH_METALINK.parent/(repo+'.curl.json'))
-            keys = ('url', 'url_effective', 'http_code', 'ssl_verify_result', 'num_redirects',
-                    'exitcode', 'size_download')
-            size = transport.get('size_header')
-            if (any(transport.get(key) != row.get(key) for key in keys)
-                    or type(size) is not int or not 0 < size <= 512*1024):
-                raise RuntimeError('AMD refresh raw official HTTPS transport evidence differs: '+repo)
-            observed_headers += size
-        if observed_headers != report['budget']['metadata_refresh_response_header_bytes']:
-            raise RuntimeError('AMD refresh official HTTP header accounting differs')
-        return {**history, 'historical_valid_until_unix': history['valid_until_unix'],
-                'valid_until_unix': expiry, 'refresh_sha256': hashlib.sha256(raw).hexdigest(),
-                'refreshed_metalink_sha256': report['metalink_receipt_sha256'], 'budget': report['budget']}
-
-    def verify_amd_install_retry(self, current, record, transaction):
-        source = AMD_DNF_INSTALL_FROM
-        owned_directory(source, private=True)
-        absent(source/'abort.json')
-        proof = {}
-        for name, digest in AMD_DNF_INSTALL_FAILURE_HASHES.items():
-            raw = bound_bytes(source/name)
-            if hashlib.sha256(raw).hexdigest() != digest:
-                raise RuntimeError('AMD initial install evidence changed: '+name)
-            if name.endswith('.json'):
-                proof[name] = json.loads(raw)
-        old_ready = proof['amd-offline-install-ready.json']
-        old_before = proof['amd-offline-install-before.json']
-        marker = bound_read(self.base/AMD_DNF_INSTALL_MARKER)
-        receipt, cleanup = proof['receipt.json'], proof['cleanup.json']
-        command, old_spec = proof['command-result.json'], proof['spec.json']
-        after = proof['amd-guest-memory-after.json']
-        stopped = cleanup['state']
-        before = bound_read(source/'non-target-before.json')
-        original = proof['package-transaction.json']
-        inventory = bound_bytes(EnvironmentStore(self.fixture.root).inventory_path(self.fixture.env_id))
-        if (transaction != original or transaction['environment_binding'] != AMD_DNF_BINDING
-                or transaction['revision_before'] != transaction['revision_after']
-                or transaction['revision_before']['package_inventory_sha256'] != AMD_DNF_INSTALL_UNCHANGED_INVENTORY
-                or record.get('runtime_state') != 'stopped' or record.get('package_inventory_status') != 'verified'
-                or record.get('content_revision') != transaction['revision_before']['content_revision']
-                or record.get('writable_revision') != transaction['revision_before']['writable_revision']
-                or record.get('package_inventory_count') != 147 or len(inventory.splitlines()) != 147
-                or record.get('package_inventory_sha256') != AMD_DNF_INSTALL_UNCHANGED_INVENTORY
-                or hashlib.sha256(inventory).hexdigest() != AMD_DNF_INSTALL_UNCHANGED_INVENTORY
-                or marker.get('attempt') != str(source) or marker.get('binding') != AMD_DNF_BINDING
-                or marker.get('prefetch_sha256') != old_ready.get('prefetch_sha256')
-                or old_ready.get('prefetch_sha256') != old_before.get('prefetch_sha256')
-                or old_ready.get('verified_rpms') != old_before.get('packages')
-                or old_ready.get('signing_fingerprint') != AMD_DNF_SIGNING_FINGERPRINT
-                or old_spec.get('guest_profile') != AMD_DNF_INSTALL_PROFILE
-                or old_spec.get('unit') == self.spec['unit'] or old_spec.get('acl_guard_unit') == self.spec['acl_guard_unit']
-                or command.get('exit_code') != 1 or receipt.get('reason') is not None
-                or receipt.get('command_result') != command or receipt.get('cleanup') != cleanup
-                or proof['rescue.json'] != cleanup
-                or cleanup.get('status') != 'STOPPED' or cleanup.get('cid') != AMD_BOOTSTRAP_CID
-                or stopped.get('Running') is not False or stopped.get('Pid') != 0
-                or cleanup['worker_final'].get('MainPID') != '0'
-                or after['cid'] != AMD_BOOTSTRAP_CID or after['transient_scope_gone'] is not True
-                or after['saved_memory'] != 384*MIB or after['saved_memory_swap'] != 512*MIB
-                or current != proof['native-after.json'] or current.keys() != before.keys()
-                or any(current[cid] != before[cid] for cid in current if cid != AMD_BOOTSTRAP_CID)
-                or any(current[AMD_BOOTSTRAP_CID]['state'][key] != stopped[key]
-                       or stopped[key] != after['state'][key]
-                       for key in ('StartedAt', 'FinishedAt', 'Running', 'Pid', 'Status'))):
-            raise RuntimeError('AMD retry requires the exact stopped DNF option-parser failure and unchanged inventory')
-        validate_amd_dnf_option_failure(transaction)
-
-    def claim_amd_offline_install(self):
-        if self.check_preconditions() != bound_read(self.out/'non-target-before.json'):
-            raise RuntimeError('AMD native inventory changed before the one permitted installation')
-        proof = bound_read(self.out/'amd-offline-install-before.json')
-        claim = {'attempt': str(self.out), 'binding': AMD_DNF_BINDING,
-                 'prefetch_sha256': proof['prefetch_sha256'], 'owner': reuse.process(os.getpid())}
-        if self.spec.get('guest_profile') == AMD_DNF_INSTALL_REFRESH_PROFILE:
-            claim['refresh_sha256'] = proof['refresh_sha256']
-        register_intent(self.base/amd_install_marker(self.spec.get('guest_profile')), claim)
-
-    def package_maintenance_marker(self):
-        name = ('package-recovery-attempt.json' if self.phase == 'recover'
-                else 'package-native-repair-attempt.json')
-        return self.base/name
-
-    def verify_recovery_provenance(self, current):
-        previous = INTEL_RECOVER_FROM
-        owned_directory(previous, private=True)
-        absent(self.package_maintenance_marker())
-        old_spec = bound_read(previous/'spec.json')
-        abort = bound_read(previous/'abort.json')
-        receipt = bound_read(previous/'receipt.json')
-        clean = bound_read(previous/'cleanup.json')
-        live = bound_read(previous/'live-binding.json')
-        earlier = bound_read(previous/'non-target-before.json')
-        after = bound_read(previous/'native-after.json')
-        stopped = clean.get('state', {})
-        worker = clean.get('worker_final', {})
-        cid = INTEL_RECOVER_BINDING['container_id']
-        if (validate_spec(old_spec) != self.fixture or old_spec['phase'] != 'prepare'
-                or abort.get('reason') != 'INVALID_HARD_LIMIT' or receipt.get('reason') != abort['reason']
-                or receipt.get('cleanup') != clean or bound_read(previous/'rescue.json') != clean
-                or clean.get('status') != 'STOPPED' or clean.get('cid') != cid
-                or stopped.get('Running') is not False or stopped.get('Pid') != 0
-                or stopped.get('Status') != 'exited' or stopped.get('OOMKilled') is not False
-                or live.get('cid') != cid or live.get('coverage_verified') is not True
-                or live.get('started_at') != stopped.get('StartedAt')
-                or worker.get('MainPID') != '0' or worker.get('ControlGroup') != ''
-                or cid not in after
-                or any(after[cid]['state'].get(key) != stopped.get(key)
-                       for key in ('StartedAt', 'FinishedAt', 'Running', 'Pid', 'Status'))
-                or {key: value for key, value in after.items() if key != cid}
-                   != {key: value for key, value in earlier.items() if key != cid}):
-            raise RuntimeError('Intel package abort or stopped native inventory differs')
-        path = EnvironmentStore(self.fixture.root).transaction_path(INTEL_RECOVER_TRANSACTION)
-        raw = bound_bytes(path)
-        txn = json.loads(raw)
-        record, pending = self.pending_transactions()
-        steps = txn.get('native', [])
-        install = bound_read(previous/'admitted-package-step-1.json')
-        if (binding_for(record) != INTEL_RECOVER_BINDING
-                or pending != [txn] or txn.get('id') != INTEL_RECOVER_TRANSACTION
-                or txn.get('environment_binding') != INTEL_RECOVER_BINDING
-                or txn.get('phase') != 'running' or txn.get('operation') != 'install'
-                or len(steps) != 2 or steps[0].get('exit_code') != 0
-                or steps[1].get('argv') != install.get('logical_argv')
-                or steps[1].get('exit_code') != 137 or install.get('plan') != old_spec.get('package_plan')):
-            raise RuntimeError('Intel package recovery requires the exact interrupted transaction')
-        plan = self.verify_repair_plan(old_spec['package_plan'])
-        proof = {'source': str(previous), 'binding': INTEL_RECOVER_BINDING, 'transaction': txn,
-                 'transaction_sha256': hashlib.sha256(raw).hexdigest(),
-                 'abort_sha256': hashlib.sha256(bound_bytes(previous/'abort.json')).hexdigest(),
-                 'cleanup_sha256': hashlib.sha256(bound_bytes(previous/'cleanup.json')).hexdigest(),
-                 'signed_archive_plan_sha256': plan}
-        if self.phase == 'recover':
-            proof['native_repair'] = self.verify_native_repair(after, current, proof)
-        elif current != after:
-            raise RuntimeError('container state changed after the Intel package abort')
-        return proof
-
-    def verify_repair_plan(self, admitted):
-        raw = bound_bytes(INTEL_REPAIR_PLAN)
-        result = json.loads(raw)
-        plan = result['plan']
-        closure = plan['closure']
-        repair_cache_entries(closure)
-        archives = [row for row in closure if row.get('name') == 'libllvm19']
-        expected = {'arch': 'amd64', 'version': '1:19.1.7-3+b1', 'download_bytes': INTEL_REPAIR_SIZE,
-                    'sha256': INTEL_REPAIR_SHA256}
-        if (result.get('status') != 'PASS' or result.get('cid') != INTEL_RESUME_CID
-                or plan.get('package_plan') != admitted or admitted.get('requests') != INTEL_REPAIR_REQUESTS
-                or len(archives) != 1
-                or any(archives[0].get(key) != value for key, value in expected.items())):
-            raise RuntimeError('native repair archive differs from the original signed plan')
-        return hashlib.sha256(raw).hexdigest()
-
-    def verify_native_repair(self, original_after, current, provenance):
-        previous = INTEL_REPAIR_FROM
-        owned_directory(previous, private=True)
-        absent(previous/'abort.json')
-        spec = bound_read(previous/'spec.json')
-        claim = bound_read(self.base/'package-native-repair-attempt.json')
-        receipt = bound_read(previous/'receipt.json')
-        command = bound_read(previous/'command-result.json')
-        cleanup = bound_read(previous/'cleanup.json')
-        report = bound_read(previous/'native-maintenance.json')
-        admitted = bound_read(previous/'recovery-before.json')
-        worker = cleanup.get('worker_final', {})
-        stopped = cleanup.get('state', {})
-        cid = INTEL_RESUME_CID
-        if (validate_spec(spec) != self.fixture or spec['phase'] != 'native-repair'
-                or claim.get('attempt') != str(previous) or claim.get('binding') != INTEL_RECOVER_BINDING
-                or claim.get('transaction') != INTEL_RECOVER_TRANSACTION
-                or claim.get('transaction_sha256') != admitted.get('transaction_sha256')
-                or not reuse.same_execution(claim.get('owner'), bound_read(previous/'command-identity.json'))
-                or {key: value for key, value in admitted.items() if key not in ('transaction', 'transaction_sha256')}
-                   != {key: value for key, value in provenance.items() if key not in ('transaction', 'transaction_sha256')}
-                or receipt.get('reason') is not None or receipt.get('command_result') != command
-                or receipt.get('cleanup') != cleanup
-                or bound_read(previous/'rescue.json') != cleanup
-                or cleanup.get('status') != 'STOPPED' or cleanup.get('cid') != cid
-                or stopped.get('Running') is not False or stopped.get('Pid') != 0
-                or worker.get('MainPID') != '0' or worker.get('ControlGroup') != ''
-                or bound_read(previous/'non-target-before.json') != original_after
-                or bound_read(previous/'native-after.json') != current or cid not in current
-                or any(current[cid]['state'].get(key) != stopped.get(key)
-                       for key in ('StartedAt', 'FinishedAt', 'Running', 'Pid', 'Status'))
-                or {key: value for key, value in current.items() if key != cid}
-                   != {key: value for key, value in original_after.items() if key != cid}):
-            raise RuntimeError('required native repair did not cleanly stop the pinned Intel fixture')
-        archive = report.get('verified_archive', {})
-        if (report.get('kind') != 'native-maintenance-only'
-                or report.get('binding') != INTEL_RECOVER_BINDING
-                or report.get('transaction_id') != INTEL_RECOVER_TRANSACTION
-                or report.get('package_recovery_completed') is not False
-                or report.get('stopped') != {'cid': cid, 'pid': 0}
-                or report.get('transaction_before') != admitted.get('transaction')
-                or report.get('transaction_after') != provenance['transaction']
-                or not same_pending_transaction_after_stop(admitted['transaction'], provenance['transaction'])
-                or archive.get('path') != INTEL_REPAIR_ARCHIVE or archive.get('size') != INTEL_REPAIR_SIZE
-                or archive.get('sha256') != INTEL_REPAIR_SHA256):
-            raise RuntimeError('native repair receipt did not verify the original package plan')
-        closure = bound_read(INTEL_REPAIR_PLAN)['plan']['closure']
-        verify_repair_cache_report(report, repair_cache_entries(closure))
-        actions = [step for step in report.get('commands', []) if step.get('native_package_exec') is True]
-        if (len(actions) != len(INTEL_REPAIR_STEPS)
-                or any(action.get('label') != label or action.get('argv') != argv
-                       or action.get('state') != 'finished' or action.get('exit_code') != 0
-                       or action.get('environment') != intel_repair_environment()
-                       for (label, argv), action in zip(INTEL_REPAIR_STEPS.items(), actions))):
-            raise RuntimeError('native repair commands did not complete the reviewed transaction repair')
-        audit = actions[-1]
-        audit_log = audit.get('stdout', '')
-        if (not re.fullmatch(r'maintenance-[0-9]{2}-audit\.stdout', audit_log)
-                or audit.get('stdout_bytes') != 0 or bound_bytes(previous/audit_log)):
-            raise RuntimeError('native repair dpkg audit is not empty')
-        result = {'attempt': str(previous), 'audit_stdout': audit_log, 'cid': cid,
-                  'maintenance_sha256': hashlib.sha256(bound_bytes(previous/'native-maintenance.json')).hexdigest()}
-        if (command.get('exit_code') == 0
-                and report.get('status') == 'NATIVE_REPAIRED_REQUIRES_PKG_RECOVER'
-                and report.get('completed_original_closure') == 53):
-            return result
-        if (command.get('exit_code') != 1 or report.get('status') != 'FAILED'
-                or report.get('error') != 'native repair changed packages outside the reviewed set or remains incomplete'):
-            raise RuntimeError('native repair did not complete and is outside the exact reconciliation')
-        result['readonly_reconciliation'] = self.verify_intel_reconciliation(previous, report)
-        return result
-
-    def verify_intel_reconciliation(self, previous, report):
-        raw = bound_bytes(INTEL_RECONCILIATION)
-        value = json.loads(raw)
-        after_log = previous/'maintenance-07-inventory-after.stdout'
-        if (value.get('schema_version') != 1 or value.get('kind') != 'readonly-package-reconciliation'
-                or value.get('status') != 'RECONCILED_REQUIRES_PKG_RECOVER'
-                or value.get('source_attempt') != str(previous)
-                or value.get('binding') != INTEL_RECOVER_BINDING
-                or value.get('transaction_id') != INTEL_RECOVER_TRANSACTION
-                or value.get('package_recovery_completed') is not False
-                or value.get('original_exact_requests') != INTEL_REPAIR_REQUESTS
-                or value.get('verified_closure') != report.get('verified_closure')
-                or value.get('transaction_after') != report.get('transaction_after')
-                or value.get('installed_original_closure') != 52
-                or value.get('omitted_recommendation') != INTEL_OPTIONAL_RECOMMENDATION
-                or value.get('inventory_after_sha256') != hashlib.sha256(bound_bytes(after_log)).hexdigest()):
-            raise RuntimeError('read-only package reconciliation does not match the recorded optional omission')
-        self.verify_reconciliation_sources(previous, value.get('source_files'))
-        return {'path': str(INTEL_RECONCILIATION), 'sha256': hashlib.sha256(raw).hexdigest(),
-                'installed_original_closure': 52, 'omitted_recommendation': INTEL_OPTIONAL_RECOMMENDATION}
-
-    def verify_reconciliation_sources(self, previous, rows):
-        expected = {str(path): path for path in intel_reconciliation_sources(previous)}
-        if not isinstance(rows, list) or len(rows) != len(expected):
-            raise RuntimeError('read-only package reconciliation source set differs')
-        for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get('path'), str):
-                raise RuntimeError('read-only package reconciliation contains an unbound source')
-            path = expected.pop(row['path'], None)
-            if path is None:
-                raise RuntimeError('read-only package reconciliation contains an unbound source')
-            payload = bound_bytes(path)
-            if (type(row.get('bytes')) is not int or row['bytes'] != len(payload)
-                    or row.get('sha256') != hashlib.sha256(payload).hexdigest()):
-                raise RuntimeError('read-only package reconciliation source fingerprint mismatch')
-
-    def verify_recovery_claim(self):
-        proof = bound_read(self.out/'recovery-before.json')
-        claim = bound_read(self.package_maintenance_marker())
-        path = EnvironmentStore(self.fixture.root).transaction_path(INTEL_RECOVER_TRANSACTION)
-        if (claim.get('attempt') != str(self.out) or claim.get('binding') != INTEL_RECOVER_BINDING
-                or claim.get('transaction_sha256') != proof.get('transaction_sha256')
-                or claim.get('transaction') != INTEL_RECOVER_TRANSACTION
-                or not reuse.same_execution(claim.get('owner'), reuse.process(os.getpid()))
-                or hashlib.sha256(bound_bytes(path)).hexdigest() != claim['transaction_sha256']):
-            raise RuntimeError('Intel package recovery worker or original transaction changed')
 
     def check_preconditions(self):
         if (self.base/'.guard-abort.json').exists():
@@ -1611,71 +840,6 @@ class HardwareAttempt:
                 if leases.get('leases') or leases.get('bridge'):
                     raise RuntimeError('fixture has leases or a bridge requiring formal recovery')
         return state
-
-    def media_recovery_proof(self):
-        previous_stage = self.spec.get('previous_stage', 'install')
-        original = self.out.parent/previous_stage
-        owned_directory(original, private=True)
-        absent(original/'admitted-package-step-1.json')
-        previous = bound_read(original/'receipt.json')
-        simulation = bound_read(original/'apt-final-simulation.json')
-        txn = bound_read(original/'package-transaction.json')
-        config = self.active_config()
-        record = bound_read(self.record_path)
-        pending = [item for item in EnvironmentStore(self.fixture.root).transactions_for(self.fixture.env_id)
-                   if item.get('recovery_required')]
-        if len(pending) != 1 or len(txn['native']) != 2:
-            raise RuntimeError('Intel media recovery needs one interrupted install transaction')
-        current = pending[0]
-        stopped = {**txn, 'container_stopped_at': current.get('container_stopped_at'),
-                   'native': [txn['native'][0], {**txn['native'][1], 'cleanup': 'container-stopped'}]}
-        diagnostic = ('Unable to fetch some archives' if previous_stage == 'install'
-                      else 'E: Unsupported file ')
-        if (not bound_read(original/'spec.json').get('intel_media_cache')
-                or previous['cleanup']['status'] != 'STOPPED' or previous['reason'] is not None
-                or simulation['exit_code'] != 100 or diagnostic not in simulation['stderr']
-                or current != stopped or not current.get('container_stopped_at') or not txn.get('recovery_required')
-                or txn['environment_binding'] != binding_for(record)
-                or txn['environment_binding']['container_id'] != config['cid']
-                or txn['revision_before'] != txn['revision_after']
-                or txn['revision_before']['package_inventory_sha256'] != record['package_inventory_sha256']
-                or txn['native'][0].get('exit_code') != 0
-                or txn['native'][1].get('guest') is not None or txn['native'][1].get('exit_code') is not None):
-            raise RuntimeError('Intel media recovery requires the exact failed pre-submission cache check')
-        return txn
-
-    def recover_intel_media(self):
-        verify_hardware_permission(self)
-        txn = self.media_recovery_proof()
-        service = self.service()
-        result = service.recover_packages(self.fixture.env_id)
-        reuse.put(self.out/'result.json', result)
-        if (result.get('status') != 'recovered' or result.get('transactions') != [txn['id']]
-                or result['package_inventory_sha256'] != txn['revision_before']['package_inventory_sha256']):
-            raise RuntimeError('Intel media recovery inventory does not match the pre-write snapshot')
-
-    def verify_cuda_setup_retry(self, current):
-        previous = V100_A_SETUP_ATTEMPT
-        receipt = bound_read(previous/'receipt.json')
-        setup = bound_read(self.base/'create-attempt.json')
-        for name in ('create-intent.json', 'created-container.json', 'start-intent.json', 'abort.json'):
-            absent(previous/name)
-        if (setup.get('attempt') != str(previous) or setup.get('fixture') != self.spec['fixture']
-                or receipt['cleanup']['status'] != 'NO_START'
-                or receipt['cleanup']['worker_final']['MainPID'] != '0'
-                or receipt['cleanup']['worker_final']['ControlGroup'] != ''
-                or receipt['reason'] is not None or receipt['command_result']['exit_code'] != 2
-                or bound_bytes(previous/'command.log').strip() != b"No module named 'multilinux'"
-                or bound_bytes(previous/'events.jsonl').strip()
-                or current != bound_read(previous/'native-after.json')):
-            raise RuntimeError('V100 pre-submission failure does not match the retained setup evidence')
-        for path in (self.fixture.root, self.fixture.shared, self.hooks):
-            owned_directory(path, private=True)
-            if next(path.iterdir(), None) is not None:
-                raise RuntimeError('V100 setup retry requires the original empty project directories')
-        from unifier.service import EnvironmentService as OfficialService
-        if importlib.import_module('multilinux.service').EnvironmentService is not OfficialService:
-            raise RuntimeError('V100 source snapshot is still incomplete')
 
     def begin_create(self):
         reuse.verify_permission(self.config, self.out)
@@ -2859,7 +2023,7 @@ def verify_hardware_permission(attempt):
 
 
 def intel_repair_environment():
-    return {**native_env('debian13'), 'DPKG_DEB_THREADS_MAX': '1'}
+    return hardware_historical_replay.intel_repair_environment()
 
 
 _SELF = sys.modules[__name__]
@@ -2921,56 +2085,20 @@ def validate_amd_dnf_option_failure(transaction):
 
 
 def intel_reconciliation_sources(previous):
-    names = ('inventory-before', 'cache-stat-before', 'cache-sha256', 'cache-stat-after',
-             'unpack', 'finish-cached-install', 'audit', 'inventory-after')
-    return [
-        INTEL_REPAIR_PLAN, INTEL_RECOVER_FROM/'06-apt-package-sizes.stdout',
-        *(previous/name for name in ('native-maintenance.json', 'receipt.json',
-                                    'cleanup.json', 'command-result.json', 'rescue.json')),
-        *(previous/f'maintenance-{index:02d}-{name}.{stream}'
-          for index, name in enumerate(names) for stream in ('stdout', 'stderr')),
-    ]
+    return hardware_historical_replay.intel_reconciliation_sources(previous)
 
 
 def repair_cache_entries(closure):
-    entries = []
-    for row in closure:
-        name, version, arch, digest = (row[key] for key in ('name', 'version', 'arch', 'sha256'))
-        size = row['download_bytes']
-        if (not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*', name)
-                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9+:~.-]*', version)
-                or arch not in {'amd64', 'all'} or not CID.fullmatch(digest)
-                or type(size) is not int or size <= 0):
-            raise RuntimeError('cache entry is outside the reviewed Debian package plan')
-        path = f"/var/cache/apt/archives/{name}_{version.replace(':', '%3a')}_{arch}.deb"
-        entries.append({'name': name, 'version': version, 'arch': arch,
-                        'path': path, 'size': size, 'sha256': digest})
-    if (len(entries) != 53 or len({entry['path'] for entry in entries}) != 53
-            or sum(entry['size'] for entry in entries) != 70470836):
-        raise RuntimeError('cache archive count or total differs from the signed plan')
-    return entries
+    return hardware_historical_replay.repair_cache_entries(closure)
 
 
 def verify_repair_cache_report(report, expected):
-    closure = report.get('verified_closure', {})
-    entries = closure.get('entries')
-    if (closure.get('package_count') != 53 or closure.get('total_bytes') != 70470836
-            or not isinstance(entries, list) or len(entries) != 53 or len(expected) != 53):
-        raise RuntimeError('native repair cache is not the whole original 53-package plan')
-    for entry, planned in zip(entries, expected):
-        metadata = entry.get('stat', '').split()
-        if ({key: value for key, value in entry.items() if key != 'stat'} != planned
-                or len(metadata) != 6 or not stat.S_ISREG(int(metadata[0], 16))
-                or metadata[3] != str(planned['size'])):
-            raise RuntimeError('native repair cache entry differs from its signed archive')
+    return hardware_historical_replay.verify_repair_cache_report(report, expected)
 
 
 def same_pending_transaction_after_stop(before, after):
     """An official lifecycle stop may add only the stop timestamp to a finished step."""
-    stamp = after.get('container_stopped_at')
-    return (isinstance(stamp, str) and bool(stamp)
-            and {key: value for key, value in before.items() if key != 'container_stopped_at'}
-            == {key: value for key, value in after.items() if key != 'container_stopped_at'})
+    return hardware_historical_replay.same_pending_transaction_after_stop(before, after)
 
 
 def command_timeout(attempt, requested, *, cleanup=False, holdback=0):

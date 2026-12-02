@@ -1,6 +1,132 @@
 {
+  "reuse_fixtures": {
+    "debian_gui_fixture": {
+      "cid": "e58754f0645ae1ff2924cb09a7264cc821e44893e7589a7fd0ebca09ce5f5e45",
+      "project_rel": ".lab/guarded-expansion-20261103/environment",
+      "env_id": "debian13",
+      "environment_uuid": "ae147c3e-3e65-41ac-ac8d-9257c9202696",
+      "generation": 1
+    },
+    "sh10_task_profile": {
+      "task_profile": "sh10-20261112-close-fixed",
+      "unit": "unifier-wps-close-1112-fixed"
+    },
+    "remote_package_seconds": {
+      "remote-package-20261112": 300,
+      "remote-package-prepare": 900
+    },
+    "remote_package_bindings": {
+      "fedora44": [
+        "31324dbcefe5262532f4e8ce8d4bf7220a2a31ed8d5cc00f9e747b413d194156",
+        "808394a7-e158-47ef-a1d8-9cb24070de5b"
+      ],
+      "arch": [
+        "aa38e5466b9665765aefe9931f5550eec78631bfa820121469391845cef7e430",
+        "5b2111b6-f07e-4a95-9791-8a208343ba13"
+      ]
+    },
+    "remote_bridge_project": "/home/agent/expansion-continuation-20261103/bridge-environments"
+  },
+  "hardware_probes": {
+    "egl_probe_sha256": "d4c3feed8c050eebd250dd666113cf7ee158712681c0e445cf474f9a042d6b07",
+    "egl_frame_sha256": "0874bcce322a1fd4c5adc518624caee24dcef001ea415d0f1e926a3310a9b57c"
+  },
+  "arch_recovery": {
+    "evidence_relpath": "artifacts/v008-arch-gpu-20261117-HIiJexUu",
+    "recovery_txn": "txna50c6285ae92",
+    "recovery_cid": "d62e7139aaaae731299992fd19f722dd21c4bec5b1e39245f73542fd84a3088f",
+    "transaction_sha256": "536d9403ddc5e8e94f2b8a0183aae90c618e825e183a80c89523e3a7b2736b6d"
+  },
+  "intel_historical": {
+    "resume_cid": "9a6c635b14d4e3ea63b6af2f767420ef55a5191011c29c203525f3cd32088b88",
+    "retry_start_error": "conmon failed: exit status 1",
+    "recover_transaction": "txne70ac1f03324",
+    "recover_binding": {
+      "environment_id": "debian13",
+      "environment_uuid": "fe835ffd-31cb-4397-94af-57bc5f65941d",
+      "generation": 1,
+      "container_id": "9a6c635b14d4e3ea63b6af2f767420ef55a5191011c29c203525f3cd32088b88"
+    },
+    "repair_controller_sha256": "202cc5fc48f2174c9349a7a6894b4093149bcc128375dc0da2284f374ce22f57",
+    "repair_archive": "/var/cache/apt/archives/libllvm19_1%3a19.1.7-3+b1_amd64.deb",
+    "optional_recommendation": {
+      "name": "libgpm2",
+      "version": "1.20.7-11+b2",
+      "arch": "amd64",
+      "recommended_by": "libncursesw6"
+    },
+    "repair_size": 25978316,
+    "repair_sha256": "db0d614d61345ca710fb73e75105f1ec6e38898fa7b3aa99fa7eb7d8b0a11d57",
+    "repair_requests": [
+      "python3=3.13.5-1",
+      "libgbm1=25.0.7-2+deb13u1",
+      "libegl1=1.7.0-1+b2",
+      "libegl-mesa0=25.0.7-2+deb13u1",
+      "libgles2=1.7.0-1+b2",
+      "libgl1-mesa-dri=25.0.7-2+deb13u1"
+    ]
+  },
+  "amd_historical": {
+    "bootstrap_from": "/home/agent/v008-gpu-drm-20261115T183930/amd-create-m96",
+    "bootstrap_cid": "2180a83540510175c2d177c0decf0cf852788fbe77d6c6263d98737fd644fa3f",
+    "dnf_install_transaction": "txn124e64406e4c",
+    "dnf_install_unchanged_inventory": "4fbc88c890ab44ee974f34584be338afd98956bdb78224fc6c8c05b0bb722801",
+    "dnf_install_controller_sha256": "3c6a8ed16e312d41d7768d438ab38be6eb5b5644468ead2171f3f5aff2c7b1f5",
+    "dnf_install_retry_controller_sha256": "78219f33b2f1fd6f413cfdcc13072b1f711e4de1cfae9f28e7b1fd97f690e3a1",
+    "dnf_install_refresh_controller_sha256": "ce8ed4e485dc0bf1c08887e5699043fcb905b35c229c59526dedeede1d7b4dfe",
+    "dnf_primary_sha256": "5f7627e03a2ccf2d47c938ade42ada547e5101a4a3701449f384d8d29f4cfdbf",
+    "dnf_query_sha256": "038b6de3dec18502bf3c3fcb649fc54af5d395a94fa6dffd88102e8db6cc2128",
+    "dnf_prefetch_timeout": "one-shot RPM fetch failed: python3-libs-3.14.10-1.fc44.x86_64.rpm (curl 28)",
+    "dnf_prefetch_remaining": [
+      "python3-libs",
+      "spirv-tools-libs"
+    ],
+    "dnf_prefetch_expiry": 1794751539,
+    "dnf_prefetch_partial_id": [
+      64512,
+      13895499,
+      33152,
+      1001,
+      8420948,
+      1794749873872066096
+    ],
+    "dnf_prefetch_timeout_transfer": {
+      "source": "original-prefetch",
+      "completed_unix": 1794749873,
+      "size_header": 428,
+      "size_download": 8420948,
+      "attempt_sha256": "3dd72d01a43e2b86cc1655d0c0e6ba747dbf9dce22ed919eb20ffd41d66b74f8",
+      "curl_sha256": "73167678fa1eaf6dbe498df026813be9a4b923016b9c89a5508a2b7ba1099c07"
+    },
+    "dnf_mirrors": {
+      "fedora": "https://ftp.fau.de/fedora/linux/releases/44/Everything/x86_64/os/",
+      "updates": "https://mirror.23m.com/fedora/linux/updates/44/Everything/x86_64/"
+    },
+    "dnf_cache_root": "/var/cache/unifier-fedora-query-continuation-20261115a",
+    "dnf_signing_fingerprint": "36f612dcf27f7d1a48a835e4dbfcf71c6d9f90a6",
+    "dnf_exact_plan": {
+      "requests": [
+        "python3-0:3.14.10-1.fc44.x86_64",
+        "mesa-libgbm-0:26.2.6-1.fc44.x86_64",
+        "libglvnd-egl-1:1.7.0-9.fc44.x86_64",
+        "mesa-libEGL-0:26.2.6-1.fc44.x86_64",
+        "libglvnd-gles-1:1.7.0-9.fc44.x86_64",
+        "mesa-dri-drivers-0:26.2.6-1.fc44.x86_64"
+      ],
+      "download_bytes": 67971267,
+      "installed_bytes": 274202076,
+      "signed_repository": "fedora-44: fedora,fedora-cisco-openh264,updates RPM OpenPGP"
+    },
+    "dnf_retry_controller_sha256": "22335a8d9e07d2f704b8dee09c39beaefb1d6ffeda1451ba61a47e2323872f52",
+    "dnf_binding": {
+      "environment_id": "fedora44",
+      "environment_uuid": "a1e18eb1-72f6-4d99-8178-a4c88cb0e213",
+      "generation": 1,
+      "container_id": "2180a83540510175c2d177c0decf0cf852788fbe77d6c6263d98737fd644fa3f"
+    }
+  },
   "AMD_DNF_INSTALL_RETRY_FAILURE_HASHES": {
-    "result.json": "746fa20487cf747c19e511f7b9714328b63ca3c1c07238fa3991bbb79f214768",
+    "result.json": "746fa20487cf47c19e511f7b9714328b63ca3c1c07238fa3991bbb79f214768",
     "receipt.json": "87e24a8f95cde8782c99beeb28f65f1a6eef4303d31a57974057c670c0ff5c52",
     "command-result.json": "e81ab481572e73a7f24be6e6aad9ab81bce06a193f8004e490e42602c03bf816",
     "cleanup.json": "d8dd888814065521e1d62ee86462fa1aa8e14b2e5802e92d23a40faf50eb40d3",
@@ -11,7 +137,7 @@
     "amd-guest-memory-after.json": "014785b037fffb3862df837073d28975dc74e37d69f51a1ec67fed9fd53fe5ff",
     "amd-offline-install-before.json": "bad9cee004d34c32648f197850964fcc29a381fe927bdeaf22c48a0df4b2a0c2",
     "01-dnf-main.stdout": "6b9656d567a1f85c425deef006e4d28872103352f82f8a7b12a39283a4f5f867",
-    "02-dnf-repos.stdout": "83e9ed3babfa486262d7f5c5a97e547e8837055ac067fab3433d329e129e18b2",
+    "02-dnf-repos.stdout": "83e9ed3babfa486262d7f5c5a97e5c47e8837055ac067fab3433d329e129e18b2",
     "05-verify-cached-rpms.stdout": "6ac3ee19d36b9d2065b4f8ec535443003a636d1dbfebf2e23019c5477f8949ed",
     "06-rpm-signatures.stdout": "ecd4ea391827d2f4bb7ab3743e843bb1c66c83a725af21f784a61efdd4012649",
     "06-rpm-signatures.stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",

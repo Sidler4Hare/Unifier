@@ -36,23 +36,21 @@ SLICE = 'unifier-tests.slice'
 DEFAULT_CONTROLLER = {'memory_max': 192 * MIB, 'memory_high': 144 * MIB, 'tasks_max': 64}
 AUTHORIZED_CONTROLLER = {'memory_max': 384 * MIB, 'memory_high': 288 * MIB, 'tasks_max': 128}
 ADMITTED_CONTROLLERS = (DEFAULT_CONTROLLER, AUTHORIZED_CONTROLLER)
+_REUSE_FIXTURES = json.loads(
+    (ROOT / 'fixtures/hardware/historical_guard_hashes.json').read_text(encoding='utf-8')
+)['reuse_fixtures']
+_DEBIAN_FIXTURE = _REUSE_FIXTURES['debian_gui_fixture']
 DEBIAN_GUI_FIXTURE = {
-    'cid': 'e58754f0645ae1ff2924cb09a7264cc821e44893e7589a7fd0ebca09ce5f5e45',
-    'project': str(ROOT / '.lab/guarded-expansion-20261103/environment'),
-    'env_id': 'debian13',
-    'environment_uuid': 'ae147c3e-3e65-41ac-ac8d-9257c9202696',
-    'generation': 1,
+    'cid': _DEBIAN_FIXTURE['cid'],
+    'project': str(ROOT / _DEBIAN_FIXTURE['project_rel']),
+    'env_id': _DEBIAN_FIXTURE['env_id'],
+    'environment_uuid': _DEBIAN_FIXTURE['environment_uuid'],
+    'generation': _DEBIAN_FIXTURE['generation'],
 }
-SH10_TASK_BINDING = {**DEBIAN_GUI_FIXTURE, 'task_profile': 'sh10-20261112-close-fixed',
-                     'unit': 'unifier-wps-close-1112-fixed'}
-REMOTE_PACKAGE_SECONDS = {'remote-package-20261112': 300, 'remote-package-prepare': 900}
-
-REMOTE_PACKAGE_BINDINGS = {
-    'fedora44': ('31324dbcefe5262532f4e8ce8d4bf7220a2a31ed8d5cc00f9e747b413d194156',
-                 '808394a7-e158-47ef-a1d8-9cb24070de5b'),
-    'arch': ('aa38e5466b9665765aefe9931f5550eec78631bfa820121469391845cef7e430',
-             '5b2111b6-f07e-4a95-9791-8a208343ba13'),
-}
+SH10_TASK_BINDING = {**DEBIAN_GUI_FIXTURE, **_REUSE_FIXTURES['sh10_task_profile']}
+REMOTE_PACKAGE_SECONDS = dict(_REUSE_FIXTURES['remote_package_seconds'])
+REMOTE_PACKAGE_BINDINGS = {k: tuple(v) for k, v in _REUSE_FIXTURES['remote_package_bindings'].items()}
+REMOTE_BRIDGE_PROJECT = _REUSE_FIXTURES['remote_bridge_project']
 
 
 def fixture_resources(config):
@@ -64,7 +62,7 @@ def fixture_resources(config):
     if (not isinstance(profile, str) or profile not in REMOTE_PACKAGE_SECONDS or expected is None
             or (config.get('cid'), config.get('environment_uuid')) != expected
             or type(config.get('generation')) is not int or config['generation'] != 1
-            or config.get('project') != '/home/agent/expansion-continuation-20261103/bridge-environments'
+            or config.get('project') != REMOTE_BRIDGE_PROJECT
             or config.get('container_name') != 'ml-2b804374-'+config['env_id']
             or 'task_profile' in config
             or type(config.get('seconds')) is not int
