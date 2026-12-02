@@ -20,3 +20,9 @@ archive/evidence/screencast-*/work/artifacts/
 /archive/evidence/
 /artifacts/*
 !/artifacts/README.md
+!/artifacts/architecture-repair-20261105T104613+0800/
+!/artifacts/architecture-repair-20261105T104613+0800/**
+!/artifacts/architecture-repair-20261105T111850+0800/
+!/artifacts/architecture-repair-20261105T111850+0800/**
+!/artifacts/release-v0.0.7-20261114T155436+0800-EWALREto/
+!/artifacts/release-v0.0.7-20261114T155436+0800-EWALREto/**

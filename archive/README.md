@@ -7,3 +7,9 @@
 单文件可用 `git show <上述提交>:archive/evidence/<轮次>/<文件>` 查看；整轮可用 git archive 导出到仓库外的私有目录。不要为日常测试恢复整棵历史树，不要恢复到运行中的容器管理目录。本次没有改写 Git 历史或清理对象库。
 
 逐文件清理清单位于本机 `~/.local/state/unifier/maintenance/cleanup-20261111/`，包含恢复提交与删除前大小；最近 Portal/架构修复的原始回执保留在主工作树 artifacts 中。
+
+## 后续已归档目录（2026-12）
+
+- [archive/probes-m0-m1/](probes-m0-m1/README.md)：已退役的 17 个零引用 M0/M1 早期实验探针脚本。
+- [archive/legacy-integration/](legacy-integration/README.md)：已冻结的 M1–M3 自动新建容器旧集成脚本（由 `offline_test_guard.py` / `reuse_test_guard.py` / `hardware_test_guard.py` 替代）。
+- [archive/notes/](notes/README.md)：已完成或被现行设计覆盖的早期阶段笔记（含 v0.0.8 前交接全文、Arch 中断恢复方案、Portal 修订方案、Dolphin 授权与早期腾讯会议/Ubuntu Server 方案）。
