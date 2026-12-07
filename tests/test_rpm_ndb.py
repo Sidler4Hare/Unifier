@@ -219,6 +219,21 @@ class RpmNdb(unittest.TestCase):
                 with self.assertRaisesRegex(UnifierError, 'unreferenced data'):
                     self.read()
 
+    def test_streamed_desktop_database_keeps_a_combined_limit(self):
+        inventory, _ = self.read()
+        index_size = (self.db / 'Index.db').stat().st_size
+        primary = self.db / 'Packages.db'
+        # Sparse, zero-filled free space after the final live package slot.
+        for total in (42_724_160, 64 * 1024**2):
+            with self.subTest(total=total):
+                os.truncate(primary, total - index_size)
+                current, evidence = self.read()
+                self.assertEqual(current, inventory)
+                self.assertEqual(evidence['database_bytes'], total)
+        os.truncate(primary, 64 * 1024**2 - index_size + 16)
+        with self.assertRaisesRegex(UnifierError, 'combined byte budget'):
+            self.read()
+
     def test_aggregate_size_header_count_output_and_deadline(self):
         total = sum(p.stat().st_size for p in self.db.iterdir())
         for limit, value in (('MAX_DATABASE_BYTES', total - 1), ('MAX_HEADER_BYTES', 8),

@@ -5,9 +5,8 @@ checks installed package ELF objects (including dlopen-loaded plugins), not
 arbitrary library names constructed at runtime, ABI versions or GUI behavior.
 
 The evidence is static: SONAME/NEEDED edges, the ldconfig name snapshot and
-the recorded RPATH/RUNPATH/$ORIGIN strings. No loader is invoked, so a name
-that exists somewhere in the package is only an unverified candidate and no
-search-path resolution, symbol version or dlopen outcome is claimed.
+direct matches in literal absolute RPATH/RUNPATH directories. No loader is
+invoked. Search order, dynamic tokens, symbol versions and dlopen are unverified.
 """
 from __future__ import annotations
 from pathlib import PurePosixPath
@@ -15,7 +14,9 @@ import re
 import xml.etree.ElementTree as ET
 
 from unifier.errors import UnifierError
-from unifier.packages import driver_for, package_command, parse_package_files, validate_package_name
+from unifier.packages import (
+    driver_for, inventory_has, package_command, parse_package_files, validate_package_name,
+)
 
 
 SCAN = r'''
@@ -151,6 +152,13 @@ def parse_scan(output: str) -> list[dict]:
     return objects
 
 
+def _literal_search_dirs(obj: dict) -> set[str]:
+    """Compare manifest paths lexically. Never open a path supplied by an ELF tag."""
+    # A present but empty DT_RUNPATH also supersedes DT_RPATH.
+    return {path.rstrip('/') or '/' for path in obj['runpath'] or obj['rpath']
+            if path.startswith('/') and '$' not in path and '..' not in path.split('/')}
+
+
 class DependencyRepair:
     def __init__(self, service, record: dict, transaction: dict):
         self.service, self.record, self.txn = service, record, transaction
@@ -163,7 +171,7 @@ class DependencyRepair:
                        "runtime_loading": "unverified", "workflow": "unverified",
                        "elf_objects": [], "dependency_edges": [],
                        "static_resolution": {"status": "checking", "scope": "names-only"},
-                       "evidence_scope": {"search_paths": "recorded-not-resolved",
+                       "evidence_scope": {"search_paths": "literal-direct-candidates-only",
                            "origin": "lexical-path-only", "runpath_transitivity": "unverified",
                            "symbol_versions": "unverified", "dlopen": "unverified",
                            "wrapper_environment": "unverified"}}
@@ -234,12 +242,22 @@ class DependencyRepair:
         return available, cache_paths
 
     def _record_dependency_edges(self, objects: list[dict], cache_paths: dict[str, list[str]]) -> None:
+        by_name: dict[str, set[str]] = {}
+        exact: dict[str, set[str]] = {}
+        for candidate in objects:
+            path = candidate['path']
+            filename = PurePosixPath(path).name
+            for name in {*candidate['sonames'], filename}:
+                by_name.setdefault(name, set()).add(path)
+            if candidate['sonames'] == [filename]:
+                exact.setdefault(filename, set()).add(path)
         self.report['dependency_edges'] = [{
             'object': obj['path'], 'needed': name,
             'cache_candidates': sorted(cache_paths.get(name, [])),
-            'bundled_candidates': sorted(
-                candidate['path'] for candidate in objects
-                if name in candidate['sonames'] or PurePosixPath(candidate['path']).name == name),
+            'bundled_candidates': sorted(by_name.get(name, ())),
+            'direct_path_candidates': sorted(
+                path for path in exact.get(name, ())
+                if str(PurePosixPath(path).parent) in _literal_search_dirs(obj)),
             'rpath': obj['rpath'], 'runpath': obj['runpath'], 'origin': obj['origin'],
             'loader_resolution': 'unverified',
         } for obj in objects for name in obj['needed']]
@@ -283,22 +301,38 @@ class DependencyRepair:
             blocked = resolution["unselectable"][0]
             raise UnifierError(f"dependency {blocked['library']} has {blocked['providers']} "
                                "repository providers; automatic selection is unresolved")
-        if set(selected) <= set(self.report["installed"]):
-            raise UnifierError("installed provider did not satisfy the missing library")
         return selected
+
+    def _existing_private_providers(self, pending: list[str], hints: set[str]) -> set[str]:
+        """Scan installed private providers before considering another native write."""
+        resolution = self.report['rounds'][-1]
+        # An unrelated private dependency must not suppress repair of a
+        # library missing from the default search path or a runtime log.
+        ordinary = hints | {edge['needed'] for edge in self.report['dependency_edges']
+                            if not _literal_search_dirs(edge)}
+        eligible = set(pending)
+        for name, providers in resolution['providers'].items():
+            if name in ordinary:
+                eligible.difference_update(providers)
+        if not eligible:
+            return set()
+        inventory = self.capture(self.driver.inventory()).stdout
+        present = {package for package in eligible if inventory_has(inventory, package)}
+        resolution['already_installed'] = sorted(present)
+        return present
 
     def _run(self, packages: list[str], libraries) -> dict:
         hints = {validate_library(name) for name in libraries}
         packages = {validate_package_name(package) for package in packages}
-        # A repository provider must appear in the loader cache. Once repair
-        # selects it, its newly scanned SONAME cannot count as a bundled copy
-        # and mask an ineffective installation.
+        # A provider's SONAME alone cannot mask an ineffective installation.
+        # An explicit runtime failure still requires a cache entry.
         repository_required = set(hints)
+        inspected_providers = set()
         provider_ready = False
         for attempt in range(3):
             # Native installation may upgrade original files, and providers
             # can themselves have undeclared dependencies. Re-read both.
-            scope = sorted(packages | set(self.report["installed"]))
+            scope = sorted(packages | inspected_providers)
             objects = self.inspect_packages(scope)
             self.report.update(elf_objects=objects, objects=len(objects), packages=scope)
             required = hints | {name for obj in objects for name in obj["needed"]}
@@ -306,8 +340,14 @@ class DependencyRepair:
             bundled.update(PurePosixPath(obj["path"]).name for obj in objects)
             available, cache_paths = self._read_loader_cache(required)
             self._record_dependency_edges(objects, cache_paths)
-            self.report["bundled_candidates"] = sorted((required - available) & bundled - repository_required)
-            missing = sorted(required - available - (bundled - repository_required))
+            # A private library can be absent from ldconfig. Every direct
+            # consumer must name a directory containing the exact scanned ELF.
+            edges = self.report['dependency_edges']
+            unmatched = {e['needed'] for e in edges if not e['direct_path_candidates']}
+            direct = {e['needed'] for e in edges} - unmatched - hints
+            candidates = (bundled - repository_required) | direct
+            self.report["bundled_candidates"] = sorted((required - available) & candidates)
+            missing = sorted(required - available - candidates)
             self.report["unresolved"] = missing
             repository_missing = [name for name in missing if LIBRARY.fullmatch(name)]
             unsupported = sorted(set(missing) - set(repository_missing))
@@ -330,7 +370,14 @@ class DependencyRepair:
                 self._ensure_provider_index()
                 provider_ready = True
             selected = self._resolve_round_providers(missing, repository_missing)
-            self.service.log("automatic dependency repair: " + ", ".join(selected))
-            self.change(self.driver.install(selected))
-            self.report["installed"].extend(selected)
+            pending = sorted(set(selected) - inspected_providers)
+            if not pending:
+                raise UnifierError("installed provider did not satisfy the missing library")
+            inspected_providers.update(pending)
+            present = self._existing_private_providers(pending, hints)
+            pending = [p for p in pending if p not in present]
+            if pending:
+                self.service.log("automatic dependency repair: " + ", ".join(pending))
+                self.change(self.driver.install(pending))
+                self.report["installed"].extend(pending)
         raise AssertionError("bounded dependency repair")

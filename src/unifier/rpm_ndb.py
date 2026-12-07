@@ -11,13 +11,16 @@ import zlib
 
 from unifier.errors import UnifierError
 from unifier.package_inventory import (
-    InventoryUnsupported, MAX_DATABASE_BYTES, MAX_INVENTORY_BYTES, MAX_PACKAGES,
-    normalize_inventory,
+    InventoryUnsupported, MAX_INVENTORY_BYTES, MAX_PACKAGES, normalize_inventory,
 )
 from unifier.rpm_inventory import MAX_HEADER_BYTES, RpmDatabaseFiles, rpm_decoder, rpm_inventory_row
 
 
 NDB_PATHS = ('/usr/lib/sysimage/rpm',)
+# A Leap GTK/PipeWire installation already needs ~41 MiB across both files.
+# NDB reads individual blobs and pages. Keep the smaller shared limit for
+# backends that copy their entire database before decoding it.
+MAX_DATABASE_BYTES = 64 * 1024**2
 PAGE = 4096  # Slot pages in Packages.db and the supported amd64 Index.db.
 SLOT = struct.Struct('<4sIII')
 NAME_TAG = 1000  # RPMTAG_NAME

@@ -109,6 +109,38 @@ SPLIT = PLUGIN.replace(
     " 0x0000000000000001 (NEEDED) Shared library: [libghost.so.9]")
 
 
+class PrivateLibraryBoxes(PluginBoxes):
+    library = "libpulsecommon-17.0.so"
+    directory = "/usr/lib64/pulseaudio"
+    second_path = directory
+    provider_soname = library
+    provider_filename = library
+    provider_installed = True
+
+    def __init__(self):
+        super().__init__()
+        self.providers = "libpulse0\n"
+
+    def _answer(self, info, argv):
+        if self.provider_installed:
+            self.installed.setdefault(info.env_id, set()).add("libpulse0")
+        path = self.directory + "/" + self.provider_filename
+        if argv[:2] == ["dpkg-query", "-L"]:
+            files = [path] if argv[2] == "libpulse0" else ["/usr/bin/pactl", "/usr/bin/parec"]
+            return ExecResult(0, "\n".join(files) + "\n", "")
+        if argv[:3] == ["/bin/sh", "-c", SCAN]:
+            records = {
+                "/usr/bin/pactl": elf_record("/usr/bin/pactl", [self.library])
+                + f" (RPATH) Library rpath: [{self.directory}]\n",
+                "/usr/bin/parec": elf_record("/usr/bin/parec", [self.library])
+                + f" (RPATH) Library rpath: [{self.directory}]\n"
+                + f" (RUNPATH) Library runpath: [{self.second_path}]\n",
+                path: elf_record(path, sonames=[self.provider_soname]),
+            }
+            return ExecResult(0, "".join(records[p] for p in argv[4:]) + "UNIFIER_SCAN_DONE\n", "")
+        return super()._answer(info, argv)
+
+
 class SplitProviderBoxes(PluginBoxes):
     """One missing library has exactly one provider, another has none."""
 
@@ -250,6 +282,43 @@ class DependencyTransactions(unittest.TestCase):
         self.assertEqual(report["unresolved"], ["libthird.so.1"])
         self.assertEqual(len(report["rounds"]), 2)
         self.assertIn("did not converge", report["error"])
+
+    def test_private_provider_is_a_static_candidate_for_each_direct_consumer(self):
+        for present in (True, False):
+            with self.subTest(present=present):
+                runtime = PrivateLibraryBoxes()
+                runtime.provider_installed = present
+                _, txn = self.transaction(runtime)
+                self.assertEqual(txn["phase"], "completed", txn["native_error"])
+                report = txn["dependency_repair"]
+                self.assertEqual(report["installed"], [] if present else ["libpulse0"])
+                self.assertEqual(report["status"], "bundled-candidates-unverified")
+                self.assertEqual(report["unresolved"], [])
+                self.assertEqual(report["runtime_loading"], "unverified")
+                self.assertEqual(report["workflow"], "unverified")
+                self.assertEqual(report["bundled_candidates"], [runtime.library])
+                for edge in report["dependency_edges"]:
+                    self.assertEqual(edge["direct_path_candidates"], [runtime.directory + "/" + runtime.library])
+                    self.assertEqual(edge["loader_resolution"], "unverified")
+
+    def test_private_provider_requires_exact_file_soname_and_all_direct_edges(self):
+        for field, value in (("second_path", "/usr/lib64/other"), ("second_path", ""),
+                             ("second_path", "$ORIGIN"), ("provider_soname", "other.so"),
+                             ("provider_filename", "other.so")):
+            with self.subTest(field=field, value=value):
+                runtime = PrivateLibraryBoxes()
+                setattr(runtime, field, value)
+                _, txn = self.transaction(runtime)
+                self.assertEqual(txn["failure_phase"], "dependency-repair")
+                self.assertIn(runtime.library, txn["dependency_repair"]["unresolved"])
+
+    def test_private_path_candidate_cannot_override_a_reported_loading_failure(self):
+        runtime = PrivateLibraryBoxes()
+        service, _ = self.transaction(runtime)
+        txn = service.repair_dependencies("deps", ["vendor"], libraries=[runtime.library])
+        self.assertEqual(txn["failure_phase"], "dependency-repair")
+        self.assertEqual(txn["dependency_repair"]["unresolved"], [runtime.library])
+        self.assertEqual(txn["dependency_repair"]["bundled_candidates"], [])
 
     def test_new_provider_soname_cannot_hide_an_ineffective_install(self):
         runtime = RecursivePluginBoxes()
