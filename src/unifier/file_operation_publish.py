@@ -55,6 +55,15 @@ class _TargetPublish:
             raise _Reconcile(
                 "the operation staging name already exists as an unknown object; "
                 "refusing to claim or replace it") from exc
+        try:
+            self._record_stage(record, parent_fd, descriptor)
+        except BaseException:
+            _close_fds(descriptor)
+            raise
+        return descriptor
+
+    def _record_stage(self, record: dict, parent_fd: int, descriptor: int) -> None:
+        stage = record["stage"]
         observed = os.fstat(descriptor)
         stage.update({
             "dev": observed.st_dev,
@@ -68,7 +77,6 @@ class _TargetPublish:
         self._write_journal(record)
         os.fsync(parent_fd)
         self._fault("STAGING_CREATED")
-        return descriptor
 
     def _stage_identity_matches(self, record: dict, observed: os.stat_result) -> bool:
         stage = record["stage"]
@@ -113,8 +121,6 @@ class _TargetPublish:
         except OSError:
             pass
         os.fsync(stage_fd)
-        os.close(stage_fd)
-        stage_fd = -1
         os.fsync(parent_fd)
         read_fd = os.open(record["stage"]["name"], _READ_FLAGS, dir_fd=parent_fd)
         try:
@@ -565,7 +571,8 @@ class _TargetPublish:
                     os.ftruncate(stage_writable, 0)
                 self._copy_to_stage(
                     record, source_fd, stage_writable, target_parent_fd)
-                stage_writable = -1
+                closing, stage_writable = stage_writable, -1
+                os.close(closing)
             self._publish(record, target_parent_fd, record["stage"]["name"],
                           target_name)
             self._verify_published_ownership(

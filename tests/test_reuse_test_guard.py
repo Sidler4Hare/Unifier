@@ -1,4 +1,5 @@
 """Exact cleanup identities and refusal before dangerous runtime operations."""
+import errno
 import json
 from pathlib import Path
 import tempfile
@@ -293,6 +294,58 @@ class ControllerBudgetContracts(unittest.TestCase):
             (group/'memory.stat').write_text('anon 1\n')
             with self.assertRaisesRegex(RuntimeError,'missing anon or file'):
                 guard.memory_classes('/job')
+
+    def test_subgroup_teardown_does_not_drop_a_surviving_sibling(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(guard, 'CG', Path(directory)):
+            job = Path(directory) / 'job'
+            sibling = job / 'worker'
+            sibling.mkdir(parents=True)
+            (sibling / 'memory.stat').write_text('anon 4\nfile 6\n')
+            (sibling / 'memory.current').write_text('10')
+            (sibling / 'pids.current').write_text('1')
+            original = guard.memory_classes
+            for code in (errno.ENOENT, errno.ENODEV):
+                guest = job / 'guest'
+                guest.mkdir()
+
+                def read_classes(group):
+                    if group == '/job/guest':
+                        guest.rmdir()
+                        raise OSError(code, 'guest removed during read')
+                    return original(group)
+
+                with self.subTest(code=code), patch.object(guard, 'memory_classes', read_classes):
+                    self.assertEqual(guard.subgroup_metrics('/job'), [
+                        {'cgroup': '/job/worker', 'memory': 10, 'tasks': 1, 'anon': 4, 'file': 6}])
+
+    def test_subgroup_read_failure_is_fatal_while_child_exists(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(guard, 'CG', Path(directory)):
+            guest = Path(directory) / 'job/guest'
+            guest.mkdir(parents=True)
+            (guest / 'memory.stat').write_text('anon 4\nfile 6\n')
+            with self.assertRaises(FileNotFoundError):
+                guard.subgroup_metrics('/job')  # Missing memory.current in a live group.
+            with patch.object(guard, 'memory_classes', side_effect=OSError(errno.ENODEV, 'still present')):
+                with self.assertRaises(OSError) as raised:
+                    guard.subgroup_metrics('/job')
+                self.assertEqual(raised.exception.errno, errno.ENODEV)
+
+    def test_subgroup_disappearance_cannot_hide_parent_loss_or_io_failure(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(guard, 'CG', Path(directory)):
+            job = Path(directory) / 'job'
+            guest = job / 'guest'
+            for code in (errno.EIO, errno.ENODEV):
+                guest.mkdir(parents=True)
+
+                def disappear(group):
+                    guest.rmdir()
+                    if code == errno.ENODEV:
+                        job.rmdir()
+                    raise OSError(code, 'read failed')
+
+                with self.subTest(code=code), patch.object(guard, 'memory_classes', disappear):
+                    with self.assertRaises(OSError):
+                        guard.subgroup_metrics('/job')
 
     def test_too_many_subgroups_are_refused(self):
         root=Path(tempfile.mkdtemp()); self.addCleanup(lambda: __import__('shutil').rmtree(root))

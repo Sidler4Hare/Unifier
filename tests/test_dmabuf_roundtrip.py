@@ -275,6 +275,9 @@ class DmaBufRoundtripTests(unittest.TestCase):
 
         self.assertFalse(summary["zero_copy"])
         self.assertTrue(summary["resources_released"])
+        if receipt := os.environ.get("UNIFIER_DMABUF_RECEIPT"):
+            with Path(receipt).open("x", encoding="utf-8") as stream:
+                json.dump(summary, stream, indent=2)
 
 
 if __name__ == "__main__":

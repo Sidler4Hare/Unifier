@@ -490,7 +490,9 @@ class PackageRecovery(unittest.TestCase):
         record = service.store.load("probe")
         name = record["runtime"]["container_name"]
         runtime.containers[name] = replace(runtime.containers[name], container_id="replacement")
-        service.stop("probe")
+        with self.assertRaisesRegex(UnifierError, "container identity changed"):
+            service.stop("probe")
+        self.assertTrue(runtime.containers[name].running)
         saved = service.show_transaction(txn["id"])
         self.assertEqual(saved["native"][-1]["cleanup"], "unknown")
         self.assertNotIn("container_stopped_at", saved)

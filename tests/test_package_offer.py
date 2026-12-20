@@ -92,6 +92,7 @@ class OfferPolicyTests(unittest.TestCase):
             self.assertIn("application/vnd.debian.binary-package;", entry)
             self.assertNotIn("application/x-rpm", entry)
             self.assertIn("Terminal=true", entry)
+            self.assertIn(f"UNIFIER_HOME={root / 'state'}", entry)
             self.assertIn(" offer --keep-open %f", entry)
             self.assertTrue((mime / "packages" / "unifier-archpkg.xml").is_file())
             remove_registration(root / "state", desktop, mime)

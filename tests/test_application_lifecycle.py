@@ -20,6 +20,7 @@ from test_on_demand import ready
 import test_runtime_control as handshake
 from unifier.application_supervisor import observe, signal_exact
 from unifier.application_leases import cancel_application
+from unifier.application_status import app_status
 from unifier.errors import UnifierError
 from unifier.on_demand import LaunchGroup, live_leases, managed_open, managed_exec
 from unifier.runtime import GuestProcess, parse_guest_ready
@@ -107,6 +108,9 @@ class ApplicationLifecycle(unittest.TestCase):
                 self.assertTrue(self.group.read()['leases'])
                 self.assertEqual(self.group.read()['bridge'], {'fixture': 'bridge'})
                 self.assertEqual(self.service.inspect('debian13')['runtime_state'], 'running')
+                report = app_status(self.service, 'notes')
+                self.assertEqual(report['state'], 'running', report)
+                self.assertEqual(len(report['leases']), 1)
                 stop.assert_not_called()
             finally:
                 (self.root/'end-daemon').touch()
@@ -114,6 +118,7 @@ class ApplicationLifecycle(unittest.TestCase):
             self.assertEqual(self.group.read()['leases'], {})
             stop.assert_called_once()
         self.assertEqual(self.service.inspect('debian13')['runtime_state'], 'stopped')
+        self.assertEqual(app_status(self.service, 'notes')['state'], 'idle')
 
     def test_worker_recovery_reconnects_by_token_even_before_pid_was_saved(self):
         token = self.group.acquire('notes', owned_execution=True)

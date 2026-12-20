@@ -5,6 +5,7 @@ An independent systemd service supervises it; ExecStopPost runs rescue even
 if the supervisor dies. All permission is tied to one spec and exact binding.
 """
 from __future__ import annotations
+import errno
 import fcntl
 import json
 import math
@@ -217,8 +218,17 @@ def subgroup_metrics(group, limit=16):
             classes = memory_classes(relative)
             memory = int((child / 'memory.current').read_text())
             tasks = int((child / 'pids.current').read_text())
-        except FileNotFoundError:
-            continue
+        except OSError as exc:
+            # cgroupfs may return ENODEV on an already open metric when a
+            # transient scope exits. Only skip a confirmed, vanished child.
+            if exc.errno not in (errno.ENOENT, errno.ENODEV):
+                raise
+            try:
+                child.lstat()
+            except FileNotFoundError:
+                child.parent.stat()  # Losing the aggregate is always fatal.
+                continue
+            raise
         rows.append({'cgroup': relative, 'memory': memory, 'tasks': tasks, **classes})
     return rows
 

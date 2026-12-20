@@ -157,6 +157,7 @@ def command_specs(language: str) -> list[tuple[str, str]]:
         ("init", _TEXTS[language]["init"]),
         ("configure", _TEXTS[language]["configure"]),
         ("list", _TEXTS[language]["list"]),
+        ("status", _TEXTS[language]["status"]),
         ("dirs", _TEXTS[language]["dirs"]),
         ("path", _TEXTS[language]["path"]),
         ("ls", _TEXTS[language]["ls"]),

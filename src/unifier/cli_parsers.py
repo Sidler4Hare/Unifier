@@ -4,6 +4,7 @@ import argparse
 
 from unifier.catalog import PREPARED
 from unifier.desktop_clients import CLIENTS
+from unifier.errors import UnifierError
 from unifier.native_io import add_package_arguments
 
 
@@ -94,6 +95,17 @@ def _add_env_setup_commands(operations, handlers: dict) -> None:
     start.set_defaults(func=handlers["cmd_start"])
 
 
+def configure_env_run(parser):
+    parser.description = ("Execute argv inside a started environment. "
+                          "Write the command after --. The process sees that environment's files, not the host root.")
+    parser.epilog = "Example: unifier env run debian13 --workdir /usr -- true"
+    parser.add_argument("id")
+    parser.add_argument("--workdir", help="absolute path inside the environment")
+    parser.add_argument("--env", action="append", default=None, metavar="KEY",
+                        help="pass this host variable; repeatable")
+    return parser
+
+
 def _add_env_management_commands(operations, handlers: dict) -> None:
     portal_bridge = operations.add_parser(
         "portal-bridge", help="show or configure the Portal bridge for an existing desktop")
@@ -166,11 +178,8 @@ def _add_env_management_commands(operations, handlers: dict) -> None:
 
     # Parsed by cmd_run before this parser runs, so `unifier env -h` can still list it.
     run = operations.add_parser("run", help="execute argv in a started environment")
-    run.add_argument("id")
-    run.add_argument("--workdir")
-    run.add_argument("--env", action="append", default=[], metavar="KEY",
-                     help="host variable to pass through; repeatable")
-    run.set_defaults(func=lambda args: handlers["cmd_run_help"](args) or 0)
+    configure_env_run(run)
+    run.set_defaults(func=handlers["cmd_run_help"])
 
 
 def _add_env_commands(commands, handlers: dict) -> None:
@@ -250,7 +259,18 @@ def _add_pkg_commands(commands, handlers: dict) -> None:
     show.set_defaults(func=handlers["cmd_pkg_show"])
 
 
+def _id_argument(validate):
+    def parse(value):
+        try:
+            return validate(value)
+        except UnifierError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+    return parse
+
+
 def _add_app_commands(commands, handlers: dict) -> None:
+    from unifier.desktop import validate_app_id
+    from unifier.environment_contract import validate_env_id
     from unifier.file_chooser import MODES
     from unifier.input_method import MODES as INPUT_METHOD_MODES
 
@@ -272,6 +292,21 @@ def _add_app_commands(commands, handlers: dict) -> None:
     add.add_argument("--set", action="append", default=None, metavar="KEY=VALUE",
                      help="extra environment value stored in the launch record; repeatable")
     add.set_defaults(func=handlers["cmd_app_add"])
+    listing = app_ops.add_parser("list", help="list saved applications without contacting the runtime",
+                                 description="List application registrations in the selected state root. "
+                                             "Reads local records only.")
+    listing.add_argument("--env", metavar="ENV", type=_id_argument(validate_env_id),
+                         help="filter by registered environment ID")
+    listing.add_argument("--json", action="store_true", help="emit JSON (default)")
+    listing.set_defaults(func=handlers["cmd_app_list"])
+    status = app_ops.add_parser("status", help="check managed application executions",
+                                description="Idle means there are no managed leases for this application. "
+                                            "May inspect Podman "
+                                            "and read supervisor receipts inside an already running container. "
+                                            "Never starts a container or releases a lease.")
+    status.add_argument("id", type=_id_argument(validate_app_id), help="application ID from app list")
+    status.add_argument("--json", action="store_true", help="emit JSON (default)")
+    status.set_defaults(func=handlers["cmd_app_status"])
     app_show = app_ops.add_parser("show", help="print one launch record")
     app_show.add_argument("id")
     app_show.set_defaults(func=handlers["cmd_app_show"])
@@ -417,6 +452,16 @@ def _add_file_commands(commands, handlers: dict) -> None:
     file_open.set_defaults(func=handlers["cmd_file_open"])
 
 
+def configure_project_run(parser):
+    parser.description = "Run one command in a project session. Write the command and its arguments after --."
+    parser.add_argument("project")
+    parser.add_argument("--cwd")
+    parser.add_argument("--env", action="append", default=[], metavar="KEY")
+    parser.add_argument("--tty", action="store_true", help="allocate a TTY only on an actual terminal")
+    parser.add_argument("--integration", help="require this installed desktop integration journal")
+    return parser
+
+
 def _add_project_commands(commands, handlers: dict) -> None:
     project = commands.add_parser("project", help="register a host project and its toolchain")
     project_ops = project.add_subparsers(dest="operation", required=True)
@@ -450,13 +495,7 @@ def _add_project_commands(commands, handlers: dict) -> None:
     project_plan.set_defaults(func=handlers["cmd_project_plan"])
     project_run = project_ops.add_parser(
         "run", help="run one argv array in a project session; command follows --")
-    project_run.add_argument("project")
-    project_run.add_argument("--cwd")
-    project_run.add_argument("--env", action="append", default=[], metavar="KEY")
-    project_run.add_argument("--tty", action="store_true",
-                             help="allocate a TTY only on an actual terminal")
-    project_run.add_argument("--integration",
-                             help="require this installed desktop integration journal")
+    configure_project_run(project_run)
     project_run.set_defaults(func=handlers["cmd_project_run"])
     project_shell = project_ops.add_parser(
         "shell", help="enter one project shell; later commands are ordinary guest commands")

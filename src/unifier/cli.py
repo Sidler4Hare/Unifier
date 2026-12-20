@@ -27,17 +27,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="unifier env run",
-        description="Execute argv inside a started environment. "
-                    "Write the command after --. The process sees that environment's files, not the host root.",
-        epilog="Example: python3 tools/unifier.py env run debian13 --workdir /usr -- true",
-    )
-    parser.add_argument("id")
-    parser.add_argument("--workdir", help="absolute path inside the environment")
-    parser.add_argument("--env", action="append", default=None, metavar="KEY",
-                        help="pass this host variable; the rest of the host environment stays outside")
-    return parser
+    return cli_parsers.configure_env_run(argparse.ArgumentParser(prog="unifier env run"))
 
 
 def file_worker_parser() -> argparse.ArgumentParser:
@@ -48,43 +38,30 @@ def file_worker_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def parse_run_args(argv: list[str]):
-    if not argv or argv[0] in {"-h", "--help"}:
-        run_parser().print_help()
+def _parse_command_argv(parser, argv: list[str], label: str):
+    options, command = _split_double_dash(argv)
+    if not argv or "-h" in options or "--help" in options:
+        parser.print_help()
         return None
     if "--" not in argv:
-        raise UnifierError("run requires -- before the command argv")
-    split = argv.index("--")
-    options, command = argv[:split], argv[split + 1:]
+        raise UnifierError(f"{label} requires -- before the command argv")
     if not command:
-        raise UnifierError("run requires the command argv after --")
-    args = run_parser().parse_args(options)
+        raise UnifierError(f"{label} requires the command argv after --")
+    args = parser.parse_args(options)
     args.argv = command
     return args
+
+
+def parse_run_args(argv: list[str]):
+    return _parse_command_argv(run_parser(), argv, "run")
 
 
 def project_run_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="unifier project run")
-    parser.add_argument("project")
-    parser.add_argument("--cwd")
-    parser.add_argument("--env", action="append", default=[], metavar="KEY")
-    parser.add_argument("--tty", action="store_true")
-    return parser
+    return cli_parsers.configure_project_run(argparse.ArgumentParser(prog="unifier project run"))
 
 
 def parse_project_run_args(argv: list[str]):
-    if not argv or argv[0] in {"-h", "--help"}:
-        project_run_parser().print_help()
-        return None
-    if "--" not in argv:
-        raise UnifierError("project run requires -- before the command argv")
-    split = argv.index("--")
-    options, command = argv[:split], argv[split + 1:]
-    if not command:
-        raise UnifierError("project run requires the command argv after --")
-    args = project_run_parser().parse_args(options)
-    args.argv = command
-    return args
+    return _parse_command_argv(project_run_parser(), argv, "project run")
 
 
 def project_worker_parser() -> argparse.ArgumentParser:
@@ -537,6 +514,20 @@ def cmd_app_add(args) -> int:
     return 0
 
 
+def cmd_app_list(args) -> int:
+    from unifier.application_status import list_apps
+
+    print(json.dumps(list_apps(service_factory(), args.env), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_app_status(args) -> int:
+    from unifier.application_status import app_status
+
+    print(json.dumps(app_status(service_factory(), args.id), ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_app_show(args) -> int:
     print(json.dumps(service_factory().show_app(args.id), ensure_ascii=False, indent=2))
     return 0
@@ -564,17 +555,17 @@ def cmd_app_input_method(args) -> int:
     return 0
 
 
-def _app_group(args):
+def _app_group(args, *, create=True):
     from unifier.on_demand import LaunchGroup
     from unifier.environment_contract import validate_env_id
     service = service_factory()
     env_id = validate_env_id(args.environment)
     service.store.load(env_id)
-    return LaunchGroup(service, env_id)
+    return LaunchGroup(service, env_id, create=create)
 
 
 def cmd_app_leases(args):
-    state = _app_group(args).read()
+    state = _app_group(args, create=False).read()
     for lease in state['leases'].values():
         lease.setdefault('worker_version', None)
     bridge = state.get('bridge')
@@ -1013,10 +1004,9 @@ def cmd_file_status(args) -> int:
 
 
 def cmd_file_recover(args) -> int:
-    print(json.dumps(
-        control_factory().recover_file_operations(args.operation),
-        ensure_ascii=False, indent=2))
-    return 0
+    results = control_factory().recover_file_operations(args.operation)
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+    return 0 if all(item.get("complete") is True for item in results) else 1
 
 
 def cmd_file_list(args) -> int:
@@ -1058,8 +1048,47 @@ def cmd_run(argv: list[str]) -> int:
                                  env_keys=args.env or [])
 
 
-def main(argv: list[str] | None = None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
+def _parse_root_option(argv):
+    """Only the prefix is global. Guest argv and worker protocols remain opaque."""
+    from unifier.install import parse_state_root
+
+    if not argv or argv[0].partition("=")[0] != "--state-root":
+        return None, argv
+    _, equals, value = argv[0].partition("=")
+    if equals:
+        rest = argv[1:]
+    else:
+        if len(argv) < 2:
+            raise UnifierError("--state-root requires an absolute path")
+        value, rest = argv[1], argv[2:]
+    if rest and rest[0].partition("=")[0] == "--state-root":
+        raise UnifierError("specify --state-root only once")
+    return parse_state_root(value), rest
+
+
+def main(argv: list[str] | None = None, *, installed: bool = False) -> int:
+    from unifier.install import command_root, installation_root
+
+    try:
+        root, argv = _parse_root_option(list(sys.argv[1:] if argv is None else argv))
+    except (UnifierError, OSError, ValueError) as exc:
+        print(f"unifier: {exc}", file=sys.stderr)
+        return 2
+    try:
+        if (root is None and argv[:2] in (["app", "list"], ["app", "status"])
+                and not {"--help", "-h"}.intersection(argv)):
+            from unifier.application_status import application_root
+            root = application_root()
+        elif installed and root is None:
+            root = installation_root()
+        with command_root(root):
+            return _dispatch(argv)
+    except (UnifierError, OSError, ValueError) as exc:
+        print(f"unifier: {exc}", file=sys.stderr)
+        return 1
+
+
+def _dispatch(argv: list[str]) -> int:
     from unifier import shortcuts
 
     if not argv or argv[0] in {"-h", "--help"}:
@@ -1069,43 +1098,39 @@ def main(argv: list[str] | None = None) -> int:
     if argv[0] in shortcuts.SHORTCUTS:
         return shortcuts.main(
             argv, context_factory=shortcut_context_factory)
-    try:
-        if argv[:2] == ["view", "_broker"]:
-            from unifier.view_broker import main as broker_main
-            return broker_main(argv[2:])
-        if argv[:2] == ["view", "_fuse"]:
-            from unifier.fuse_view import run_fuse
-            return run_fuse(argv[2:])
-        if argv[:2] == ["file", "_worker"]:
-            args = file_worker_parser().parse_args(argv[2:])
-            return cmd_file_worker(args)
-        if argv[:2] == ["env", "run"]:
-            return cmd_run(argv[2:])
-        if argv[:2] == ["project", "_worker"]:
-            args = project_worker_parser().parse_args(argv[2:])
-            return session_factory().execute(args.session)
-        if argv[:2] == ["project", "run"]:
-            args = parse_project_run_args(argv[2:])
-            if args is None:
-                return 0
-            return cmd_project_run(args)
-        if argv[:2] == ["app", "_worker"]:
-            # The supervised worker is an internal entry point. Parsing it here
-            # keeps it out of `unifier app -h` while still accepting program argv.
-            head, command = _split_double_dash(argv[2:])
-            args = worker_parser().parse_args(head)
+    if argv[:2] == ["view", "_broker"]:
+        from unifier.view_broker import main as broker_main
+        return broker_main(argv[2:])
+    if argv[:2] == ["view", "_fuse"]:
+        from unifier.fuse_view import run_fuse
+        return run_fuse(argv[2:])
+    if argv[:2] == ["file", "_worker"]:
+        args = file_worker_parser().parse_args(argv[2:])
+        return cmd_file_worker(args)
+    if argv[:2] == ["env", "run"]:
+        return cmd_run(argv[2:])
+    if argv[:2] == ["project", "_worker"]:
+        args = project_worker_parser().parse_args(argv[2:])
+        return session_factory().execute(args.session)
+    if argv[:2] == ["project", "run"]:
+        args = parse_project_run_args(argv[2:])
+        if args is None:
+            return 0
+        return cmd_project_run(args)
+    if argv[:2] == ["app", "_worker"]:
+        # The supervised worker is an internal entry point. Parsing it here
+        # keeps it out of `unifier app -h` while still accepting program argv.
+        head, command = _split_double_dash(argv[2:])
+        args = worker_parser().parse_args(head)
+        args.extra = command
+        return cmd_app_worker(args)
+    if len(argv) >= 2 and argv[0] == "app" and argv[1] in {"add", "open", "exec"}:
+        head, command = _split_double_dash(argv[2:])
+        args = build_parser().parse_args([argv[0], argv[1], *head])
+        if argv[1] == "open":
             args.extra = command
-            return cmd_app_worker(args)
-        if len(argv) >= 2 and argv[0] == "app" and argv[1] in {"add", "open", "exec"}:
-            head, command = _split_double_dash(argv[2:])
-            args = build_parser().parse_args([argv[0], argv[1], *head])
-            if argv[1] == "open":
-                args.extra = command
-            else:
-                args.argv = command
-            return args.func(args)
-        args = build_parser().parse_args(argv)
+        else:
+            args.argv = command
         return args.func(args)
-    except (UnifierError, OSError, ValueError) as exc:
-        print(f"unifier: {exc}", file=sys.stderr)
-        return 1
+    args = build_parser().parse_args(argv)
+    return args.func(args)

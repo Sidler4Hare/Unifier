@@ -14,17 +14,21 @@ same root to every detached worker, avoids chdir or process-global tricks.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import tomllib
 
 from unifier.errors import UnifierError
 
 
 ROOT_ENVIRONMENT = "UNIFIER_HOME"
+_COMMAND_ROOT: ContextVar[Path | None] = ContextVar("unifier_command_root", default=None)
 DIGEST_TEXT = r"sha256:[0-9a-f]{64}"
 
 
@@ -37,13 +41,31 @@ def _absolute_root(value: str, label: str) -> Path:
     path = Path(value)
     if not path.is_absolute():
         raise UnifierError(f"{label} must be an absolute path: {value}")
-    if "\x00" in value or "\n" in value:
+    if any(char in value for char in "\x00\n\r"):
         raise UnifierError(f"{label} contains an invalid character")
     return path.resolve(strict=False)
 
 
+def parse_state_root(value: str) -> Path:
+    if not Path(value).is_absolute():
+        raise UnifierError("--state-root requires an absolute path")
+    return _absolute_root(value, "--state-root")
+
+
+@contextmanager
+def command_root(root: Path | None):
+    """Scope a CLI selection to this call, including help and service factories."""
+    token = _COMMAND_ROOT.set(root)
+    try:
+        yield
+    finally:
+        _COMMAND_ROOT.reset(token)
+
+
 def environment_root(environ: dict | None = None) -> Path | None:
     """Return an explicitly requested isolated installation root, if any."""
+    if environ is None and (selected := _COMMAND_ROOT.get()) is not None:
+        return selected
     values = os.environ if environ is None else environ
     raw = values.get(ROOT_ENVIRONMENT)
     if raw is None or raw == "":
@@ -83,6 +105,12 @@ def worker_environment(root: Path, environ: dict | None = None) -> dict[str, str
     values = dict(os.environ if environ is None else environ)
     values[ROOT_ENVIRONMENT] = str(Path(root).resolve(strict=False))
     return values
+
+
+def desktop_command(root: Path, *, launcher: str | None = None) -> list[str]:
+    """Pin the state root even when the menu launches from another session."""
+    command = [launcher] if launcher is not None else [sys.executable, str(code_root() / "tools/unifier.py")]
+    return ["/usr/bin/env", f"{ROOT_ENVIRONMENT}={root.resolve()}", *command]
 
 
 def project_token(root: Path) -> str:

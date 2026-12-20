@@ -406,11 +406,12 @@ def _start_file_delivery(record, current, mounts):
 
 
 class LaunchGroup:
-    def __init__(self, service, env_id):
+    def __init__(self, service, env_id, *, create=True):
         self.service = service
         self.env_id = env_id
         directory = service.root / '.lab/leases'
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if create:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = directory / (env_id + '.json')
         self.lock_path = directory / (env_id + '.lock')
 
@@ -428,20 +429,24 @@ class LaunchGroup:
         return {'schema_version': 3, 'leases': {}, 'auto_stop': False, 'bridge': None}
 
     def read(self):
-        if not self.path.exists():
-            return self._empty()
         try:
             state = json.loads(self.path.read_text())
+        except FileNotFoundError:
+            if self.path.is_symlink():
+                raise UnifierError('lease state points to a missing file')
+            return self._empty()
         except json.JSONDecodeError as exc:
             raise UnifierError('lease state is corrupt; ownership recovery is required') from exc
         if not isinstance(state, dict):
             raise UnifierError('lease state must be an object; ownership recovery is required')
-        if state.get('schema_version', 1) not in {1, 2, 3}:
+        version = state.get('schema_version', 1)
+        if type(version) is not int or version not in {1, 2, 3}:
             raise UnifierError('unsupported lease schema; refusing to discard ownership')
-        state.setdefault('leases', {})
+        if version == 1:
+            state.setdefault('leases', {})
         state.setdefault('auto_stop', False)
         state.setdefault('bridge', None)
-        if not isinstance(state['leases'], dict):
+        if not isinstance(state.get('leases'), dict):
             raise UnifierError('invalid lease set; ownership recovery is required')
         state['leases'] = live_leases(state['leases'])
         return state
@@ -485,7 +490,9 @@ class LaunchGroup:
         the group lock and before ``service.start``.
         """
         token = uuid.uuid4().hex
-        with self.locked():
+        # A temporary package start must finish its stop before a new lease
+        # observes the container. Never wait for a writer under the group lock.
+        with self.locked(), self.service.package_operation_lock(self.env_id, blocking=False):
             state = self.read()
             had_leases = bool(state['leases'])
             record = self.service.store.load(self.env_id)
@@ -532,6 +539,7 @@ class LaunchGroup:
                      'worker_version': __version__}
             if app_id is not None:
                 entry.update(app_id=app_id, kind='application',
+                             app_instance_uuid=launch.get('app_instance_uuid'),
                              environment_binding=binding_for(record), user=launch.get('user'))
                 if owned_execution:
                     entry['execution'] = {'token': token, 'ownership': 'subreaper-v1',

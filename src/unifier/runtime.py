@@ -1000,8 +1000,8 @@ class PodmanRuntime:
         if result.returncode:
             raise UnifierError(f"podman create failed: {(result.stderr or '')[-2000:]}")
         container_id = (result.stdout or "").strip()
-        if not container_id:
-            raise UnifierError("podman create did not return a container id")
+        if not re.fullmatch(r"[a-f0-9]{64}", container_id):
+            raise UnifierError("podman create did not return a full container id")
         return container_id
 
     def verify_created(self, spec: CreateSpec, expected_container_id: str) -> ContainerState:
@@ -1048,15 +1048,22 @@ class PodmanRuntime:
                              capture=True, timeout=20)
         if result.returncode:
             detail = (result.stderr or "") + (result.stdout or "")
-            if "no such" in detail.lower():
+            if (result.stderr or "").strip() in {
+                f"Error: no such object: {name}",
+                f'Error: no such object: "{name}"',
+                f"Error: inspecting object: no such object: {name}",
+                f"Error: no such container: {name}",
+                f'Error: no container with name or ID "{name}" found: no such container',
+                f'Error: inspecting object: no such object: "{name}"',
+            }:
                 return None
             raise UnifierError(f"podman inspect failed: {detail[-1500:]}")
         try:
             payload = json.loads(result.stdout)
         except json.JSONDecodeError as exc:
             raise UnifierError(f"podman inspect returned invalid JSON: {exc}") from exc
-        if not payload:
-            return None
+        if not isinstance(payload, list) or len(payload) != 1 or not isinstance(payload[0], dict):
+            raise UnifierError("podman inspect returned no unique container")
         return container_state_from_inspect(name, payload[0])
 
     @staticmethod
@@ -1537,6 +1544,8 @@ class PodmanRuntime:
         info = self.inspect(name)
         if info is None:
             raise UnifierError(f"container {name} does not exist")
+        if re.fullmatch(r"[a-f0-9]{64}", name) and info.container_id != name:
+            raise UnifierError("container identity changed during inspection")
         if info.project != project or info.env_id != env_id or info.role != ROLE_ENVIRONMENT:
             raise UnifierError(
                 f"refusing to touch {name}: it is not environment {env_id} of this project")

@@ -72,6 +72,25 @@ class RuntimeTests(unittest.TestCase):
 
 
 class SupervisorTests(unittest.TestCase):
+    def test_dmabuf_scope_only_allows_the_fixed_offscreen_case(self):
+        config = {
+            'scope': 'host-dmabuf', 'unit': 'unifier-t2-dmabuf-fixture',
+            'memory_mib': 512, 'reserve_bytes': 1024**3, 'seconds': 90,
+            'root': str(guard.ROOT),
+            'command': ['/usr/bin/python3', '-m', 'unittest', '-v',
+                        'test_dmabuf_roundtrip.DmaBufRoundtripTests.'
+                        'test_gpu_dmabuf_roundtrip_when_render_node_is_accessible'],
+            'environment': {'LANG': 'C', 'LC_ALL': 'C'},
+        }
+        guard.validate_spec(config)
+        for change in ({'unit': 'unifier-t1-test'}, {'seconds': 91},
+                       {'memory_mib': 1024}, {'server_build': True},
+                       {'environment': {'PATH': '/tmp'}}, {'stdin': '/tmp/input'},
+                       {'private_root': '/tmp'}, {'command': ['true']},
+                       {'command': config['command'][:-1] + ['discover']}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                guard.validate_spec({**config, **change})
+
     def test_failed_or_missing_workload_receipt_never_becomes_success(self):
         self.assertEqual(guard.result_exit_code(None,{'exit_code':0}),0)
         self.assertEqual(guard.result_exit_code(None,{'exit_code':7}),1)

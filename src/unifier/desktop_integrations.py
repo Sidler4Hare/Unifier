@@ -13,7 +13,6 @@ import base64
 from dataclasses import dataclass
 import os
 from pathlib import Path
-import sys
 import uuid
 
 from unifier.atomic_io import atomic_replace
@@ -27,6 +26,7 @@ from unifier.desktop import (
 )
 from unifier.errors import UnifierError
 from unifier.handlers import execution_fingerprint
+from unifier.install import desktop_command
 from unifier.json_records import fsync_directory
 from unifier.desktop_launch import (
     SCHEMA_VERSION, _read, _sha, integration_collection, show_integration,
@@ -112,15 +112,13 @@ class DesktopIntegrationManager:
 
     def _project_launcher(self, project_uuid: str,
                           integration_uuid: str) -> list[str]:
-        entry = Path(__file__).resolve().parents[2] / "tools/unifier.py"
-        return [sys.executable, str(entry), "project", "shell", project_uuid,
+        return [*desktop_command(self.root), "project", "shell", project_uuid,
                 "--integration", integration_uuid]
 
     def _app_launcher(self, project_uuid: str, app_id: str, *,
                       integration_uuid: str, app_instance_uuid: str,
                       execution_sha256: str) -> list[str]:
-        entry = Path(__file__).resolve().parents[2] / "tools/unifier.py"
-        return [sys.executable, str(entry), "app", "open", app_id,
+        return [*desktop_command(self.root), "app", "open", app_id,
                 "--project", project_uuid,
                 "--integration", integration_uuid,
                 "--app-instance", app_instance_uuid,

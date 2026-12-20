@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from pathlib import Path
 import pwd
 import re
-import sys
 import uuid
 
 from unifier import package_recovery
@@ -33,10 +32,11 @@ from unifier.file_chooser import (
 from unifier.handlers import execution_fingerprint as app_execution_fingerprint
 from unifier.identity import binding_for, identity, schema_version, validate_binding
 from unifier.input_method import apply_input_method, validate_input_method
-from unifier.install import ROOT_ENVIRONMENT, code_root
+from unifier.install import desktop_command
 from unifier.operation_lock import management_lock
 from unifier.packages import driver_for, local_package_path, parse_package_files, validate_package_name
-from unifier.runtime import ExecResult
+from unifier.runtime import ExecResult, project_label
+from unifier.schema import require_dict
 
 
 ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -134,8 +134,7 @@ class ApplicationCatalogMixin:
 
     def _prepare_guest_app_runtime(self, record: dict, desktop: dict | None,
                                    executable: str, user: str | None, env: dict) -> None:
-        was_running = self._ensure_running(record["id"])
-        try:
+        with self._temporary_runtime(record["id"]):
             if user is not None:
                 # These are container directories, not the mounted session sockets.
                 runtime_dir = ((desktop or {}).get("env") or {}).get(
@@ -155,10 +154,6 @@ class ApplicationCatalogMixin:
                                       timeout=20, native=False)
             if check.returncode != 0:
                 raise UnifierError(f"{executable} is not executable in {record['id']}")
-        finally:
-            if not was_running:
-                with contextlib.suppress(Exception):
-                    self.stop(record["id"])
 
     def _add_app_spec(self, spec: AppAddSpec) -> dict:
         self._validate_app_exit_policy(spec.exit_policy, spec.on_demand)
@@ -371,13 +366,16 @@ class ApplicationCatalogMixin:
             raise UnifierError(
                 "application binding is stale: the environment generation changed; "
                 "re-register the application explicitly")
-        runtime = record.get("runtime") or {}
+        runtime = require_dict(record.get("runtime"), "invalid environment runtime record")
+        if runtime.get("project") != project_label(self.root):
+            raise UnifierError("application binding belongs to a different state root")
         if runtime.get("container_id") != binding["container_id"]:
             raise UnifierError(
                 "application binding is stale: the environment container instance changed; "
                 "re-register the application explicitly")
 
-    def _validate_launch_binding(self, launch: dict, *, record: dict | None = None) -> dict:
+    def recorded_launch_binding(self, launch: dict, record: dict) -> dict:
+        """Compare saved pins without consulting or starting the runtime."""
         binding = launch.get("environment_binding")
         if binding is None:
             raise UnifierError(
@@ -392,9 +390,13 @@ class ApplicationCatalogMixin:
                 raise UnifierError(
                     f"launch record {key} disagrees with its environment binding; "
                     "re-register the application explicitly")
-        if record is None:
-            record = self.store.load(validate_env_id(environment_id))
         self._require_record_binding(record, binding)
+        return binding
+
+    def _validate_launch_binding(self, launch: dict, *, record: dict | None = None) -> dict:
+        if record is None:
+            record = self.store.load(validate_env_id(launch.get("environment_id")))
+        binding = self.recorded_launch_binding(launch, record)
         self._require_host_compatibility(record)
         runtime = record["runtime"]
         info = self.runtime.inspect(runtime["container_name"])
@@ -420,7 +422,7 @@ class ApplicationCatalogMixin:
         user_options = {"user": launch["user"]} if launch.get("user") else {}
         argv = self._launch_argv(record, launch, argv, environment=env)
         return self.runtime.exec(
-            runtime["container_name"], argv, project=runtime["project"], env_id=record["id"],
+            self._runtime_ref(record), argv, project=runtime["project"], env_id=record["id"],
             workdir=effective_workdir, env=env, capture=capture,
             timeout=timeout, **user_options)
 
@@ -552,8 +554,7 @@ class ApplicationCatalogMixin:
         return launch
 
     def _desktop_launcher(self, app_id):
-        return ["/usr/bin/env", f"{ROOT_ENVIRONMENT}={self.root}", sys.executable,
-                str(code_root() / "tools/unifier.py"), "app", "open", app_id, "--"]
+        return [*desktop_command(self.root), "app", "open", app_id, "--"]
 
     def _export_menu_app(self, app_id, display_name, icon, wm_class, desktop_alias,
                          terminal=False, extra_fields=None):
@@ -630,14 +631,9 @@ class ApplicationCatalogMixin:
     def _capture_discovery(self, env_id: str, argv: list[str], *,
                            timeout: int = 60) -> ExecResult:
         """Run one discovery query and release only a runtime started here."""
-        was_running = self._ensure_running(env_id)
-        try:
+        with self._temporary_runtime(env_id):
             return self._exec_record(
                 self.store.load(env_id), argv, timeout=timeout, native=False)
-        finally:
-            if not was_running:
-                with contextlib.suppress(Exception):
-                    self.stop(env_id)
 
     def list_package_files(self, env_id: str, package: str) -> dict:
         """List files owned by one installed package with fixed native argv.
@@ -664,24 +660,19 @@ class ApplicationCatalogMixin:
         record = self.store.load(env_id)
         self._require_host_compatibility(record)
         local = local_package_path(record["target"], host_file)
-        with self.package_operation_lock(env_id):
-            was_running = self._ensure_running(env_id)
-            try:
-                record = self.store.load(env_id)
-                incoming = self._stage_local(record, local)
-                argv = driver_for(record).local_name(incoming)
-                result = self._exec_record(record, argv, timeout=60, native=True)
-                if result.returncode:
-                    raise UnifierError(
-                        "native package metadata query failed: "
-                        + (result.stderr or result.stdout or "unknown error")[-1500:])
-                words = result.stdout.strip().split()
-                if not words:
-                    raise UnifierError("native package metadata has no package name")
-                return validate_package_name(words[0])
-            finally:
-                if not was_running:
-                    self.stop(env_id, package_lock_held=True)
+        with self._temporary_runtime(env_id):
+            record = self.store.load(env_id)
+            incoming = self._stage_local(record, local)
+            argv = driver_for(record).local_name(incoming)
+            result = self._exec_record(record, argv, timeout=60, native=True)
+            if result.returncode:
+                raise UnifierError(
+                    "native package metadata query failed: "
+                    + (result.stderr or result.stdout or "unknown error")[-1500:])
+            words = result.stdout.strip().split()
+            if not words:
+                raise UnifierError("native package metadata has no package name")
+            return validate_package_name(words[0])
 
     def resolve_executable(self, env_id: str, executable: str) -> str:
         """Resolve an explicit guest command to an absolute path.

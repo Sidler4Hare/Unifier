@@ -275,6 +275,32 @@ class HelpAndLanguage(unittest.TestCase):
 
 
 class InitAndConfigure(unittest.TestCase):
+    def test_invalid_selection_cannot_clear_enabled_targets(self):
+        for command in ("init", "configure"):
+            for raw in (", ,", "0,1", "1 0", "0,bad", "0,", "00"):
+                with self.subTest(command=command, raw=raw), tempfile.TemporaryDirectory() as tmp:
+                    ctx, runtime = ready_context(Path(tmp))
+                    before = ctx.state.path.read_bytes()
+                    runtime.events.clear()
+                    runtime.pulls.clear()
+                    ctx.stdin_isatty = True
+                    ctx.input_fn = lambda _: raw
+                    code, out, err = run_ctx(ctx, [command])
+                    self.assertEqual(ctx.state.path.read_bytes(), before)
+                    self.assertEqual(code, 1, (out, err))
+                    self.assertIn(ctx.t("error.arguments", detail=raw), err)
+                    self.assertEqual(runtime.events, [])
+                    self.assertEqual(runtime.pulls, [])
+
+    def test_interactive_selection_preserves_valid_choices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = context(Path(tmp), isatty=True)
+            for raw, expected in (("  ", ["arch"]), ("0", []),
+                                  ("1, 1 2", ["debian13", "fedora44"])):
+                with self.subTest(raw=raw):
+                    ctx.input_fn = lambda _: raw
+                    self.assertEqual(shortcuts._interactive_selection(ctx, ["arch"]), expected)
+
     def test_same_family_selection_refuses_before_image_or_container_side_effects(self):
         for distro, target in (("ubuntu", "debian13"), ("debian", "debian13"),
                                ("fedora", "fedora44"), ("arch", "arch")):

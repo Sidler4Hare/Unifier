@@ -811,17 +811,18 @@ def _interactive_selection(ctx: Context, current: list[str]) -> list[str]:
         raise UnifierError(ctx.t("error.eof")) from exc
     if not raw:
         return list(current)
+    if raw == "0":
+        return []
+    tokens = re.findall(r"[^\s,]+", raw)
+    if not tokens:
+        raise UnifierError(ctx.t("error.arguments", detail=raw))
     chosen = []
-    for token in re.split(r"[\s,]+", raw):
-        if not token:
-            continue
-        if not token.isdigit():
+    for token in tokens:
+        if not token.isdecimal():
             raise UnifierError(ctx.t("error.arguments", detail=token))
         number = int(token)
-        if number == 0:
-            return []
         if number < 1 or number > len(names):
-            raise UnifierError(ctx.t("error.arguments", detail=token))
+            raise UnifierError(ctx.t("error.arguments", detail=raw))
         name = names[number - 1]
         if name not in chosen:
             chosen.append(name)
@@ -2069,6 +2070,11 @@ def help_command(argv: list[str], *, out=None, err=None, root: Path | None = Non
     if command is None:
         print(i18n.full_help(language), file=out)
         return 0
+    if command == "status":
+        usage, options, examples = _HELP["list"][language]
+        spec = (usage.replace("unifier list", "unifier status"), options,
+                [item.replace("unifier list", "unifier status") for item in examples])
+        return _print_help(language, command, spec, out)
     if command in {"help", "language"}:
         if command == "help":
             print(i18n.full_help(language), file=out)

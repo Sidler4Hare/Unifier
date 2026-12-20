@@ -18,6 +18,7 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -110,7 +111,7 @@ from unifier.runtime import (
     container_name,
     project_label,
 )
-from unifier.store import EnvironmentStore
+from unifier.store import EnvironmentStore, TransactionReadError
 from unifier.environment_contract import ENV_ID, validate_env_id
 from unifier.view_state import assert_no_active_views
 from unifier.wayland import plan_refresh
@@ -299,6 +300,7 @@ class EnvironmentService(ApplicationCatalogMixin):
         self.uid = os.getuid() if resolved.uid is None else resolved.uid
         self.gid = os.getgid() if resolved.gid is None else resolved.gid
         self.store = EnvironmentStore(self.root)
+        self._registration = threading.local()
         self.host_observer = resolved.host_observer if resolved.host_observer is not None else HostObserver()
         self.host_desktop = resolved.host_desktop if resolved.host_desktop is not None else HostDesktop()
         self.cache_runner = resolved.cache_runner
@@ -377,9 +379,10 @@ class EnvironmentService(ApplicationCatalogMixin):
         if existing is not None:
             raise UnifierError(
                 f"container {spec.name} already exists; this project will not replace it")
-        self.runtime.create(spec)
+        created = self.runtime.create(spec)
         return self._finish_create(
             spec, options.target_name, target, host_relationship, desktop_session,
+            created_id=created if isinstance(self.runtime, PodmanRuntime) else None,
             provision_desktop_clients=options.provision_desktop_clients)
 
     def resume_create(self, target_name: str, env_id: str | None, shares: list[str], *,
@@ -516,17 +519,19 @@ class EnvironmentService(ApplicationCatalogMixin):
 
     def _finish_create(self, spec: CreateSpec, target_name: str, target: dict,
                        host_relationship: dict, desktop_session: dict | None, *,
+                       created_id: str | None = None,
                        expected_container_id: str | None = None,
                        provision_desktop_clients: bool = False) -> dict:
         # Recovery addresses every native action by full CID. Keep the declared
         # name in the durable record, and never let a name replacement redirect
         # start/exec/stop while completing an existing container.
-        execution = replace(spec, name=expected_container_id) if expected_container_id else spec
+        pinned = expected_container_id or created_id
+        execution = replace(spec, name=pinned) if pinned else spec
         execution_identity = None
         def owned():
             value = self._require_owned_record(execution.name, spec.project, spec.env_id)
-            if expected_container_id and value.container_id != expected_container_id:
-                raise UnifierError("resume-create container identity changed")
+            if pinned and value.container_id != pinned:
+                raise UnifierError("container identity changed during creation")
             if (expected_container_id and execution_identity is not None and value.running
                     and (value.pid, value.started_at) != execution_identity):
                 raise UnifierError("resume-create execution identity changed")
@@ -570,7 +575,7 @@ class EnvironmentService(ApplicationCatalogMixin):
                         self.runtime.stop(execution.name, project=spec.project, env_id=spec.env_id)
             elif not expected_container_id:
                 with contextlib.suppress(Exception):
-                    self.runtime.remove(spec.name, project=spec.project, env_id=spec.env_id)
+                    self.runtime.remove(execution.name, project=spec.project, env_id=spec.env_id)
             raise
 
     def _require_unique_target(self, target_name: str) -> None:
@@ -624,7 +629,9 @@ class EnvironmentService(ApplicationCatalogMixin):
     def list_summaries(self) -> list[dict]:
         summaries = []
         for record in self.store.all():
-            view = self._live(record)
+            # Summaries do not expose package state. Avoid scanning all
+            # transaction journals once per environment.
+            view = self._live(record, include_transactions=False)
             summaries.append({
                 "id": view["id"],
                 "environment_uuid": view.get("environment_uuid"),
@@ -962,7 +969,7 @@ class EnvironmentService(ApplicationCatalogMixin):
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     raise UnifierError(f"cannot start {env_id}: {exc}") from exc
                 restore_xauthority_mount(record, uid=self.uid)
-                target = info.container_id if options else runtime["container_name"]
+                target = info.container_id if options else self._runtime_ref(record)
                 self.runtime.start(target, project=runtime["project"], env_id=record["id"], **options)
                 kernel = self._optional_capture(record, ["uname", "-r"])
                 # Merge into the newest record rather than writing the record
@@ -990,7 +997,7 @@ class EnvironmentService(ApplicationCatalogMixin):
             info = self._wait_while_stopping(record)
             if info.running:
                 runtime = record["runtime"]
-                self.runtime.stop(runtime["container_name"], project=runtime["project"],
+                self.runtime.stop(self._runtime_ref(record), project=runtime["project"],
                                   env_id=record["id"])
             if info.running or record.get("runtime_state") != "stopped":
                 record["runtime_state"] = "stopped"
@@ -1028,20 +1035,26 @@ class EnvironmentService(ApplicationCatalogMixin):
         env = self._allowlist(env_keys)
         runtime = record["runtime"]
         result = self.runtime.exec(
-            runtime["container_name"], argv, project=runtime["project"], env_id=record["id"],
+            self._runtime_ref(record), argv, project=runtime["project"], env_id=record["id"],
             workdir=workdir, env=env, capture=False, timeout=None)
         return result.returncode
 
     def remove(self, env_id: str) -> None:
-        env_id = validate_env_id(env_id)
-        with self.package_coordination_lock():
-            with self.package_operation_lock(env_id, blocking=False):
-                self._remove_locked(env_id)
+        from unifier.on_demand import LaunchGroup
 
-    def _remove_locked(self, env_id: str) -> None:
+        env_id = validate_env_id(env_id)
+        group = LaunchGroup(self, env_id)
+        with (self.package_coordination_lock(), group.locked(),
+              self.package_operation_lock(env_id, blocking=False)):
+            self._remove_locked(env_id, group)
+
+    def _remove_locked(self, env_id: str, group) -> None:
         with self._lifecycle_lock(env_id):
             from unifier.project_sessions import assert_environment_not_live
             assert_environment_not_live(self.root, env_id, self)
+            state = group.read()
+            if state["leases"] or state["bridge"] is not None:
+                raise UnifierError(f"cannot remove {env_id} with active leases or bridge state")
             assert_no_active_views(self.root, env_id)
             record = self.store.load(env_id)
             runtime = record["runtime"]
@@ -1050,10 +1063,10 @@ class EnvironmentService(ApplicationCatalogMixin):
             if info is None:
                 self.store.delete(record["id"])
                 return
-            if not self._matches(info, record):
+            if not self._matches(info, record) or info.container_id != runtime.get("container_id"):
                 raise UnifierError(
-                    f"refusing to remove {name}: it does not belong to environment {record['id']}")
-            self.runtime.remove(name, project=runtime["project"], env_id=record["id"])
+                    f"refusing to remove {name}: container identity changed for {record['id']}")
+            self.runtime.remove(self._runtime_ref(record), project=runtime["project"], env_id=record["id"])
             self.store.delete(record["id"])
 
     def _preflight_picker(self, record: dict, launch: dict) -> None:
@@ -1111,6 +1124,26 @@ class EnvironmentService(ApplicationCatalogMixin):
                 if state["leases"] or state["bridge"] is not None:
                     raise UnifierError(f"cannot start {env_id} for registration while it has leases or bridge state")
                 self.start(env_id, expected_binding=binding_for(record))
+            self._registration.env_id = env_id
+            try:
+                yield
+            finally:
+                del self._registration.env_id
+                if not was_running:
+                    self.stop(env_id, package_lock_held=True)
+
+    @contextlib.contextmanager
+    def _temporary_runtime(self, env_id: str):
+        """Serialize discovery with writers and new leases, including its stop."""
+        if getattr(self._registration, "env_id", None) == env_id:
+            # Registration already holds both locks and owns the temporary start.
+            yield
+            return
+        from unifier.on_demand import LaunchGroup
+
+        with (LaunchGroup(self, env_id).locked(),
+              self.package_operation_lock(env_id, blocking=False)):
+            was_running = self._ensure_running(env_id)
             try:
                 yield
             finally:
@@ -1121,8 +1154,7 @@ class EnvironmentService(ApplicationCatalogMixin):
         name = validate_package_name(name)
         record = self.store.load(validate_env_id(env_id))
         driver = driver_for(record)
-        was_running = self._ensure_running(record["id"])
-        try:
+        with self._temporary_runtime(record["id"]):
             result = self._exec_record(
                 self.store.load(record["id"]), driver.query(name),
                 timeout=30, native=True)
@@ -1136,10 +1168,6 @@ class EnvironmentService(ApplicationCatalogMixin):
                 "exit_code": result.returncode,
                 "detail": detail[-1500:],
             }
-        finally:
-            if not was_running:
-                with contextlib.suppress(Exception):
-                    self.stop(record["id"])
 
     def install_packages(self, env_id: str, packages: list[str], *, use_argv=None,
                          interactive=False, stream=False, repair_dependencies=False,
@@ -1203,10 +1231,21 @@ class EnvironmentService(ApplicationCatalogMixin):
 
     def _pending_package_transactions(self, env_id: str) -> list[dict]:
         record = self.store.load(env_id)
-        return [txn for txn in self.store.transactions_for(env_id)
-                if (txn.get("phase") in {"running", "needs-recovery"}
-                    or txn.get("recovery_required"))
-                and not package_recovery.maintenance_reconciled(record, txn)]
+        pending = []
+        for txn in self.store.transactions_for(env_id):
+            if txn.get("phase") not in {"running", "needs-recovery"} and not txn.get("recovery_required"):
+                continue
+            # Only a distinct instance with a distinct container is history.
+            # Same-instance generation/CID drift still requires reconciliation.
+            binding = validate_binding(txn.get("environment_binding"))
+            current = binding_for(record)
+            if (binding["environment_id"] == env_id
+                    and binding["environment_uuid"] != current["environment_uuid"]
+                    and binding["container_id"] != current["container_id"]):
+                continue
+            if not package_recovery.maintenance_reconciled(record, txn):
+                pending.append(txn)
+        return pending
 
     def _require_recovered_packages(self, env_id: str) -> None:
         if (self.store.load(env_id).get("package_recovery_required")
@@ -1623,20 +1662,30 @@ class EnvironmentService(ApplicationCatalogMixin):
         self.start(env_id)
         return False
 
+    def _runtime_ref(self, record: dict) -> str:
+        """Address Podman by the registered ID even after the name has been reused."""
+        runtime = record["runtime"]
+        if isinstance(self.runtime, PodmanRuntime):
+            cid = runtime.get("container_id")
+            if not isinstance(cid, str) or not re.fullmatch(r"[0-9a-f]{64}", cid):
+                raise UnifierError("a full registered container identity is required")
+            return cid
+        return runtime["container_name"]
+
     def _package_container_ref(self, record: dict) -> str:
         """Validate the journal's instance and pin real Podman calls to its CID."""
         self._require_record_binding(self.store.load(record['id']), binding_for(record))
         info = self._require_owned(record)
         if info.container_id != record["runtime"]["container_id"]:
             raise UnifierError("package container identity changed; refusing to use a replacement")
-        return info.container_id if isinstance(self.runtime, PodmanRuntime) else info.name
+        return self._runtime_ref(record)
 
     def _exec_record(self, record: dict, argv: list[str], *, timeout: int | None, native: bool,
                      pin_package: bool = False):
         self._require_host_compatibility(record)
         runtime = record["runtime"]
         return self.runtime.exec(
-            self._package_container_ref(record) if pin_package else runtime["container_name"],
+            self._package_container_ref(record) if pin_package else self._runtime_ref(record),
             argv, project=runtime["project"], env_id=record["id"],
             workdir=None, env=driver_for(record).native_env() if native else {},
             capture=True, timeout=timeout)
@@ -1743,9 +1792,14 @@ class EnvironmentService(ApplicationCatalogMixin):
             ),
         })
 
-    def _live(self, record: dict) -> dict:
+    def _live(self, record: dict, *, include_transactions: bool = True) -> dict:
         view = dict(record)
-        pending = self._pending_package_transactions(record["id"])
+        try:
+            pending = self._pending_package_transactions(record["id"]) if include_transactions else []
+        except TransactionReadError as exc:
+            view.update(package_inventory_status="unknown", package_recovery_required=True,
+                        transaction_error=str(exc))
+            pending = []
         if pending:
             view["package_inventory_status"] = "unknown"
             view["package_recovery_required"] = True
@@ -1762,7 +1816,7 @@ class EnvironmentService(ApplicationCatalogMixin):
         if info is None:
             view["runtime_state"] = "missing"
             view["resources"] = None
-        elif not self._matches(info, record):
+        elif not self._matches(info, record) or info.container_id != record["runtime"].get("container_id"):
             view["runtime_state"] = "foreign"
             view["resources"] = None
         else:
@@ -1880,7 +1934,7 @@ class EnvironmentService(ApplicationCatalogMixin):
     def _optional_capture(self, record: dict, argv: list[str]) -> str:
         runtime = record["runtime"]
         result = self.runtime.exec(
-            runtime["container_name"], argv, project=runtime["project"], env_id=record["id"],
+            self._runtime_ref(record), argv, project=runtime["project"], env_id=record["id"],
             workdir=None, env={}, capture=True, timeout=20)
         if result.returncode != 0:
             return ""
@@ -1958,6 +2012,8 @@ class EnvironmentService(ApplicationCatalogMixin):
             raise UnifierError(
                 f"refusing to operate on {record['runtime']['container_name']}: "
                 f"it does not belong to environment {record['id']}")
+        if not info.container_id or info.container_id != record["runtime"].get("container_id"):
+            raise UnifierError("container identity changed; refusing to use a replacement")
         return info
 
     def _require_owned_record(self, name: str, project: str, env_id: str) -> ContainerState:

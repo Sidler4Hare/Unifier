@@ -14,8 +14,9 @@ import re
 
 from unifier.catalog import PREPARED
 from unifier.compatibility import classify_host, relationship_plan
-from unifier.desktop import desktop_exec_quote
+from unifier.desktop import render_exec
 from unifier.errors import UnifierError
+from unifier.install import desktop_command
 
 
 DESKTOP_ID = "unifier-package-offer.desktop"
@@ -172,10 +173,12 @@ def restore_mime(text: str | None, mime: str, previous: str | None) -> str:
     return body if body.endswith("\n") else body + "\n"
 
 
-def desktop_entry(launcher: str, mimes: list[str]) -> str:
+def desktop_entry(launcher: str, mimes: list[str], *, root: Path | None = None) -> str:
     if not mimes:
         raise UnifierError("package offer has no foreign whitelist formats on this host")
     mime_line = ";".join(mimes) + ";"
+    command = [launcher] if root is None else desktop_command(root, launcher=launcher)
+    exec_line = render_exec([*command, "offer", "--keep-open"], "%f")
     return "\n".join([
         "[Desktop Entry]",
         "Type=Application",
@@ -183,7 +186,7 @@ def desktop_entry(launcher: str, mimes: list[str]) -> str:
         "Name=Unifier Package",
         "Name[zh_CN]=Unifier 安装管理",
         "Comment=Open a foreign package in Unifier or hand it back to the host",
-        f"Exec={desktop_exec_quote(launcher)} offer --keep-open %f",
+        f"Exec={exec_line}",
         "Terminal=true",
         "NoDisplay=true",
         f"MimeType={mime_line}",
@@ -268,7 +271,8 @@ def write_registration(root: Path, desktop_dir: Path, mime_dir: Path, *,
         if queried and queried != DESKTOP_ID and DESKTOP_NAME.fullmatch(queried):
             previous[mime] = queried
     desktop_dir.mkdir(parents=True, exist_ok=True)
-    (Path(desktop_dir) / DESKTOP_ID).write_text(desktop_entry(launcher, mimes), encoding="utf-8")
+    entry = desktop_entry(launcher, mimes, root=root)
+    (Path(desktop_dir) / DESKTOP_ID).write_text(entry, encoding="utf-8")
     xml = Path(mime_dir) / "packages" / "unifier-archpkg.xml"
     if "arch" in formats:
         xml.parent.mkdir(parents=True, exist_ok=True)

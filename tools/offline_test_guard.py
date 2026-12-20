@@ -1,4 +1,4 @@
-"""Run one T1 command with bounded budgets, private paths and durable receipts.
+"""Run one T1 command or an explicitly authorized, fixed T2 host probe.
 
 This is a test supervisor, not a sandbox or permission to run T2/T3 workloads.
 """
@@ -30,6 +30,13 @@ MIB = 1024**2
 MIN_OFFLINE_MEMORY_MIB = 256
 DEFAULT_MEMORY_MIB = 512
 MAX_OFFLINE_MEMORY_MIB = 1024
+DMABUF_COMMAND = [
+    '/usr/bin/python3', '-m', 'unittest', '-v',
+    'test_dmabuf_roundtrip.DmaBufRoundtripTests.'
+    'test_gpu_dmabuf_roundtrip_when_render_node_is_accessible',
+]
+PREFIXES = {'offline': 'unifier-t1-', 'host-fuse': 'unifier-t2-fuse-',
+            'host-dmabuf': 'unifier-t2-dmabuf-'}
 SERVER_BUILD_MEMORY_MIB = 2048
 HOST_FUSE_COMMAND = [
     '/usr/bin/unshare', '--user', '--map-root-user', '--mount',
@@ -92,6 +99,18 @@ def host():
     return read_host_memory_psi()
 
 
+def intel_sample(expected=None):
+    source = str(ROOT / 'src')
+    if source not in sys.path:
+        sys.path.insert(0, source)
+    from tools.hardware_guard_policy import FIXTURES, observe_device, observe_gpu
+    fixture = FIXTURES['intel']
+    device = observe_device(fixture)
+    if expected is not None and device != expected:
+        raise RuntimeError('Intel render node changed')
+    return {'device': device, **observe_gpu(fixture, 96 * 53 * 4)}
+
+
 def on_build_server():
     """The expanded build budget has been sized for one measured host."""
     if os.uname().nodename.split('.')[0] != 'b0512' or len(os.sched_getaffinity(0)) < 2:
@@ -132,6 +151,9 @@ def run_worker(temporary):
         time.sleep(.05)
     private = Path(C.get('private_root', str(OUT / 'private')))
     env = offline_environment(Path(C['root']), private, temporary, C.get('environment'))
+    if C.get('scope') == 'host-dmabuf':
+        env.update(MULTILINUX_INTEGRATION='1', MULTILINUX_RENDER_NODE='/dev/dri/renderD128',
+                   UNIFIER_DMABUF_RECEIPT=str(OUT / 'dmabuf.json'), PATH='/usr/bin:/bin')
     with (OUT / 'command.log').open('wb') as log:
         stdin = open(C['stdin'], 'rb') if C.get('stdin') else subprocess.DEVNULL
         child = subprocess.Popen(C['command'], cwd=C['root'], env=env,
@@ -167,9 +189,10 @@ def guardian():
     memory_mib = C['memory_mib']
     memory_high_mib = memory_mib * 7 // 8
     cpu_count = 2 if C.get('server_build') else 1
-    scope = ('T2 host FUSE only; private namespace, no containers or GUI'
-             if C.get('scope') == 'host-fuse'
-             else 'T1 offline only; containers and GUI not admitted')
+    scope = {'host-fuse': 'T2 host FUSE only; private namespace, no containers or GUI',
+             'host-dmabuf': 'T2 Intel DMA-BUF only; offscreen, no containers or GUI'
+             }.get(C.get('scope'), 'T1 offline only; containers and GUI not admitted')
+    gpu = C.get('scope') == 'host-dmabuf'
     receipt = {'reserve_bytes': C['reserve_bytes'], 'command': C['command'],
                'scope': scope,
                'supervisor': proc(os.getpid())}
@@ -241,12 +264,16 @@ def guardian():
                 or (cpu_count == 2 and int(quota) != 2 * int(period))):
             raise RuntimeError('actual worker cgroup budget mismatch')
         receipt['worker'] = ready
+        if gpu:
+            receipt['gpu_before'] = intel_sample()
         (OUT / 'go').touch()
         policy = GuardPolicy(reserve=C['reserve_bytes'], memory_limit=memory_mib * MIB,
                              task_limit=96, deadline=start+C['seconds']+65)
         with (OUT / 'samples.jsonl').open('w') as log:
             while True:
                 sample = host()
+                if gpu:
+                    sample['gpu'] = intel_sample(receipt['gpu_before']['device'])
                 minimum = min(minimum, sample['available'])
                 write('heartbeat.json', {'monotonic': time.monotonic()})
                 try:
@@ -285,6 +312,12 @@ def guardian():
                     raise RuntimeError('worker lost without receipt')
                 time.sleep(.25)
         receipt['command_result'] = json.loads((OUT / 'command-result.json').read_text())
+        if gpu and receipt['command_result']['exit_code'] == 0:
+            result = json.loads((OUT / 'dmabuf.json').read_text())
+            if (result.get('passed') is not True or result.get('resources_released') is not True
+                    or result.get('render_node') != '/dev/dri/renderD128'
+                    or result['readback']['matching_pixels'] != 96 * 53):
+                raise RuntimeError('missing or invalid DMA-BUF readback')
         receipt['worker_final_cgroup'] = json.loads((OUT / 'worker-final-cgroup.json').read_text())
         final = receipt['worker_final_cgroup']
         if (any(final['memory_events'].get(k, 0) for k in ('max', 'oom', 'oom_kill'))
@@ -361,21 +394,20 @@ def clean_temporary(receipt):
 
 def validate_spec(config):
     scope = config.get('scope', 'offline')
-    if scope not in {'offline', 'host-fuse'}:
+    if scope not in PREFIXES:
         raise ValueError('invalid guarded job scope')
-    is_host_fuse = scope == 'host-fuse'
-    prefix = 'unifier-t2-fuse-' if is_host_fuse else 'unifier-t1-'
-    max_seconds = 120 if is_host_fuse else 300
+    prefix = PREFIXES[scope]
+    max_seconds = {'host-fuse': 120, 'host-dmabuf': 90, 'offline': 300}[scope]
     min_memory_mib = MIN_OFFLINE_MEMORY_MIB
     max_memory_mib = MAX_OFFLINE_MEMORY_MIB
     server_build = config.get('server_build', False)
     if type(server_build) is not bool:
         raise ValueError('invalid server build setting')
     if server_build:
-        if is_host_fuse or not on_build_server():
+        if scope != 'offline' or not on_build_server():
             raise ValueError('server build requires the measured Xeon host and offline scope')
         min_memory_mib = max_memory_mib = SERVER_BUILD_MEMORY_MIB
-    elif is_host_fuse:
+    elif scope != 'offline':
         min_memory_mib = max_memory_mib = DEFAULT_MEMORY_MIB
     memory_mib = config.get('memory_mib')
     if (type(memory_mib) is not int or not min_memory_mib <= memory_mib <= max_memory_mib
@@ -389,7 +421,11 @@ def validate_spec(config):
             or not config['unit'].startswith(prefix)
             or any(c not in 'abcdefghijklmnopqrstuvwxyz0123456789-' for c in config['unit'])):
         raise ValueError('invalid T1 spec or changed safety budget')
-    if is_host_fuse:
+    if scope == 'host-dmabuf':
+        if (config['command'] != DMABUF_COMMAND or 'stdin' in config or 'private_root' in config
+                or config.get('environment') != {'LANG': 'C', 'LC_ALL': 'C'}):
+            raise ValueError('only the fixed Intel DMA-BUF readback is authorized')
+    if scope == 'host-fuse':
         command = config['command']
         probe = Path(command[-1])
         if (command[:-1] != HOST_FUSE_COMMAND or not probe.is_absolute()
@@ -416,25 +452,30 @@ def main(argv=None):
     host_fuse.add_argument('--out', required=True, type=Path)
     host_fuse.add_argument('--seconds', type=int, default=90)
     host_fuse.add_argument('--probe', required=True, type=Path)
+    dmabuf = sub.add_parser('run-host-dmabuf', help='authorized Intel renderD128 readback only')
+    dmabuf.add_argument('--out', required=True, type=Path)
+    dmabuf.set_defaults(seconds=90)
     for mode in ('guard', 'worker'):
         sub.add_parser(mode).add_argument('spec', type=Path)
     args = parser.parse_args(argv)
-    if args.mode in {'run', 'run-host-fuse'}:
-        is_host_fuse = args.mode == 'run-host-fuse'
-        if is_host_fuse:
+    if args.mode in {'run', 'run-host-fuse', 'run-host-dmabuf'}:
+        scope = 'offline' if args.mode == 'run' else args.mode.removeprefix('run-')
+        if scope == 'host-fuse':
             command = [*HOST_FUSE_COMMAND, str(args.probe.resolve())]
+        elif scope == 'host-dmabuf':
+            command = DMABUF_COMMAND
         else:
             command = args.command[1:] if args.command[:1] == ['--'] else args.command
-        prefix = 'unifier-t2-fuse-' if is_host_fuse else 'unifier-t1-'
-        locale = 'C' if is_host_fuse else args.locale
-        memory_mib = DEFAULT_MEMORY_MIB if is_host_fuse else args.memory_mib
+        prefix = PREFIXES[scope]
+        locale = args.locale if scope == 'offline' else 'C'
+        memory_mib = args.memory_mib if scope == 'offline' else DEFAULT_MEMORY_MIB
         config = {'unit': prefix+uuid.uuid4().hex[:12], 'seconds': args.seconds,
                   'memory_mib': memory_mib, 'reserve_bytes': 1024**3, 'root': str(ROOT),
                   'command': command, 'environment': {'LC_ALL': locale, 'LANG': locale}}
-        if not is_host_fuse and args.server_build:
+        if scope == 'offline' and args.server_build:
             config.update(server_build=True, memory_mib=SERVER_BUILD_MEMORY_MIB)
-        if is_host_fuse:
-            config['scope'] = 'host-fuse'
+        if scope != 'offline':
+            config['scope'] = scope
         validate_spec(config)
         out = args.out.resolve()
         out.mkdir(mode=0o700)  # Existing attempts, especially aborts, are immutable.

@@ -7,6 +7,11 @@ from pathlib import Path
 
 from unifier.atomic_io import atomic_replace, fsync_directory as _fsync_directory
 from unifier.errors import UnifierError
+from unifier.environment_contract import validate_env_id
+
+
+class TransactionReadError(UnifierError):
+    """Journal ownership or contents cannot be established safely."""
 
 
 class EnvironmentStore:
@@ -71,7 +76,48 @@ class EnvironmentStore:
         return self.root / ".lab/state/transactions" / f"{txn_id}.json"
 
     def save_transaction(self, record: dict) -> None:
-        self._write_json(self.transaction_path(record["id"]), record)
+        path = self.transaction_path(record["id"])
+        owner = path.with_suffix(".owner")
+        # Persist an independent ownership receipt before the first journal
+        # publication. An unreadable legacy journal has no trustworthy owner.
+        if not owner.exists():
+            env_id = validate_env_id(record["environment_id"])
+            self._write_json(owner, {"id": path.stem, "environment_id": env_id,
+                                    "checksum": self._owner_digest(path, env_id)})
+        elif self._journal_owner(path) != record["environment_id"]:
+            raise TransactionReadError(f"transaction ownership mismatch: {path.name}")
+        self._write_json(path, record)
+
+    @staticmethod
+    def _owner_digest(path: Path, env_id: str) -> str:
+        return hashlib.sha256(f"{path.stem}\0{env_id}".encode()).hexdigest()
+
+    def _journal_owner(self, path: Path) -> str | None:
+        try:
+            owner = json.loads(path.with_suffix(".owner").read_text(encoding="utf-8"))
+            env_id = owner["environment_id"]
+            if (owner["id"] == path.stem and isinstance(env_id, str)
+                    and owner["checksum"] == self._owner_digest(path, env_id)):
+                return validate_env_id(env_id)
+        except (OSError, ValueError, KeyError, TypeError, UnifierError):
+            pass
+        return None
+
+    def _read_transaction_for(self, path: Path, env_id: str) -> dict | None:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(record, dict) or record.get("id") != path.stem:
+                raise ValueError("invalid transaction identity")
+            owner = validate_env_id(record["environment_id"])
+            if not isinstance(record.get("phase"), str):
+                raise ValueError("missing transaction phase")
+        except (OSError, ValueError, KeyError, TypeError, UnifierError) as exc:
+            owner = self._journal_owner(path)
+            if owner is not None and owner != env_id:
+                return None
+            raise TransactionReadError(
+                f"unreadable transaction {path.name} (environment {owner or 'unknown'}): {exc}") from exc
+        return record if owner == env_id else None
 
     def load_transaction(self, txn_id: str) -> dict:
         path = self.transaction_path(txn_id)
@@ -100,7 +146,7 @@ class EnvironmentStore:
     def delete_launch(self, app_id: str) -> None:
         self.launch_path(app_id).unlink(missing_ok=True)
 
-    def all_launches(self) -> list[dict]:
+    def all_launches(self, *, strict: bool = False) -> list[dict]:
         directory = self.root / ".lab/state/launches"
         if not directory.is_dir():
             return []
@@ -108,8 +154,12 @@ class EnvironmentStore:
         for path in sorted(directory.glob("*.json")):
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError) as exc:
+                if strict:
+                    raise UnifierError(f"application record {path.stem} is unreadable: {exc}") from exc
                 continue
+            if strict and (not isinstance(record, dict) or record.get("id") != path.stem):
+                raise UnifierError(f"application record {path.stem} has an invalid id")
             if isinstance(record, dict):
                 found.append(record)
         return found
@@ -124,10 +174,10 @@ class EnvironmentStore:
             return []
         found = []
         for path in sorted(directory.glob("*.json")):
-            record = json.loads(path.read_text(encoding="utf-8"))
-            if record.get("environment_id") == env_id:
+            record = self._read_transaction_for(path, env_id)
+            if record is not None:
                 found.append(record)
-        found.sort(key=lambda item: item.get("started_at") or "")
+        found.sort(key=lambda item: str(item.get("started_at") or ""))
         return found
 
     def backup_environment(self, env_id: str) -> Path:

@@ -634,7 +634,8 @@ class FileOperations(_TargetPublish, _SourceCleanup):
                 self._transition(record, "STAGING")
                 stage_fd = self._create_stage(record, target_parent_fd)
                 self._copy_to_stage(record, source_fd, stage_fd, target_parent_fd)
-                stage_fd = -1
+                closing, stage_fd = stage_fd, -1
+                os.close(closing)
                 self._publish(record, target_parent_fd, record["stage"]["name"],
                               target_name)
                 self._verify_published_ownership(
