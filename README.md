@@ -1,10 +1,10 @@
 # Unifier
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md) · [MITNC-1.0](LICENSE)
 
-Unifier runs Linux applications and command-line tools in a managed Debian, Fedora, or Arch environment. Each environment uses its distribution’s native package manager and runs in rootless Podman on the host Linux kernel.
+Unifier runs Linux applications and command-line tools in a managed Debian, Fedora, Arch, or openSUSE Leap environment. Each environment uses its distribution’s native package manager and runs in rootless Podman on the host Linux kernel.
 
-[Download v0.0.8](https://github.com/Sidler4Hare/Unifier/releases/tag/v0.0.8) · [Release notes (简体中文)](docs/v0.0.8.md)
+[Download v0.0.9](https://github.com/Sidler4Hare/Unifier/releases/tag/v0.0.9) · [Release notes (简体中文)](docs/v0.0.9.md)
 
 ## Features
 
@@ -21,24 +21,25 @@ Use an **x86-64 Linux** host with **Python 3.11 or later**, cgroup v2, and worki
 | Debian 13 | `debian13` | APT | `.deb` |
 | Fedora 44 | `fedora44` | DNF | `.rpm` |
 | Arch Linux | `arch` | pacman | `.pkg.tar.zst` |
+| openSUSE Leap 16.1 | `opensuse-leap161` | zypper | `.rpm` |
 
-The v0.0.9 development checkout also supports **openSUSE Leap 16.1** (`opensuse-leap161`, zypper, RPM) on x86-64-v2 hosts outside the SUSE family. When Fedora and Leap are both enabled, select the RPM target with `unifier install --target opensuse-leap161 ./package.rpm`. Leap checks local RPMs against its trusted keys. [Leap adapter](设计/openSUSE-Leap适配-v0.0.9.md)
+Unifier supports **openSUSE Leap 16.1** on x86-64-v2 hosts outside the SUSE family. When Fedora and Leap are both enabled, select the RPM target with `unifier install --target opensuse-leap161 ./package.rpm`. Leap checks local RPMs against its trusted keys. [Leap adapter](设计/openSUSE-Leap适配-v0.0.9.md)
 
 The host must be on the compatibility whitelist and belong to a different distribution family from the guest. Ubuntu is part of the Debian family. Run `unifier compat matrix` to see the targets available on your host. [Host compatibility policy (简体中文)](设计/发行版派系白名单与容器关系-2026-10-28.md)
 
 ## Install
 
-Download `unifier-0.0.8.tar.gz` and `unifier-0.0.8.tar.gz.sha256` from the [v0.0.8 release](https://github.com/Sidler4Hare/Unifier/releases/tag/v0.0.8) into the same directory. Extract the verified archive in a location where you intend to keep Unifier. The installer adds a user-level launcher that points to that directory.
+Download `unifier-0.0.9.tar.gz` and `unifier-0.0.9.tar.gz.sha256` from the [v0.0.9 release](https://github.com/Sidler4Hare/Unifier/releases/tag/v0.0.9) into the same directory. Extract the verified archive in a location where you intend to keep Unifier. The installer adds a user-level launcher that points to that directory.
 
 ```sh
-sha256sum -c unifier-0.0.8.tar.gz.sha256 &&
-  tar -xzf unifier-0.0.8.tar.gz &&
-  cd unifier-0.0.8 &&
+sha256sum -c unifier-0.0.9.tar.gz.sha256 &&
+  tar -xzf unifier-0.0.9.tar.gz &&
+  cd unifier-0.0.9 &&
   python3 tools/install_unifier.py &&
   "$HOME/.local/bin/unifier" --version
 ```
 
-The last command prints `Unifier 0.0.8`. Add `$HOME/.local/bin` to your `PATH` to use the shorter commands below.
+The last command prints `Unifier 0.0.9`. Add `$HOME/.local/bin` to your `PATH` to use the shorter commands below.
 
 ## Quick start
 
@@ -63,7 +64,7 @@ To install a local package, use `unifier install ./application.deb`. For graphic
 
 ## Upgrade and rollback
 
-Close Unifier-managed applications, extract the new release to a separate directory, and run `python3 tools/install_unifier.py --upgrade` there. Keep the previous directory and the rollback link printed by the installer. Before switching, check any desktop launchers or package-file associations that point to a specific installation directory. Use the same `UNIFIER_HOME` for your existing environments and application registrations. [Upgrade and rollback steps (简体中文)](docs/v0.0.8.md#安装与升级)
+Close Unifier-managed applications, extract the new release to a separate directory, and run `python3 tools/install_unifier.py --upgrade` there. Keep the previous directory and the rollback link printed by the installer. Before switching, check any desktop launchers or package-file associations that point to a specific installation directory. Use the same `UNIFIER_HOME` for your existing environments and application registrations. [Upgrade and rollback steps (简体中文)](docs/v0.0.9.md#安装与升级)
 
 ## Documentation
 
@@ -71,3 +72,7 @@ Close Unifier-managed applications, extract the new release to a separate direct
 - [File access and permissions (简体中文)](docs/统一文件访问与权限系统-20261113.md)
 - [Project status (简体中文)](docs/当前状态.md)
 - [Repository maintenance and test workflow (简体中文)](docs/仓库维护.md)
+
+## License
+
+Unifier’s original code and documentation are available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). The license permits commercial use. It excludes Anthropic and the other parties defined in Section 2. Third-party components retain their own licenses.

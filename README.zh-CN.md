@@ -1,10 +1,10 @@
 # Unifier
 
-[English](README.md) · **简体中文**
+[English](README.md) · **简体中文** · [MITNC-1.0](LICENSE)
 
-Unifier 可在受管的 Debian、Fedora 或 Arch 环境中运行 Linux 应用和命令行工具。各环境保留本发行版的原生包管理器，在 rootless Podman 中共享宿主 Linux 内核。
+Unifier 可在受管的 Debian、Fedora、Arch 或 openSUSE Leap 环境中运行 Linux 应用和命令行工具。各环境保留本发行版的原生包管理器，在 rootless Podman 中共享宿主 Linux 内核。
 
-[下载 v0.0.8](https://github.com/Sidler4Hare/Unifier/releases/tag/v0.0.8) · [版本说明](docs/v0.0.8.md)
+[下载 v0.0.9](https://github.com/Sidler4Hare/Unifier/releases/tag/v0.0.9) · [版本说明](docs/v0.0.9.md)
 
 ## 主要功能
 
@@ -21,24 +21,25 @@ Unifier 可在受管的 Debian、Fedora 或 Arch 环境中运行 Linux 应用和
 | Debian 13 | `debian13` | APT | `.deb` |
 | Fedora 44 | `fedora44` | DNF | `.rpm` |
 | Arch Linux | `arch` | pacman | `.pkg.tar.zst` |
+| openSUSE Leap 16.1 | `opensuse-leap161` | zypper | `.rpm` |
 
-v0.0.9 开发工作树已接入 **openSUSE Leap 16.1**（`opensuse-leap161`，zypper，RPM）。宿主需要支持 x86-64-v2，并与 SUSE 分属不同派系。Fedora 和 Leap 同时启用时，用 `unifier install --target opensuse-leap161 ./package.rpm` 指定目标。Leap 使用客体已信任的密钥校验本地 RPM。[Leap 适配说明](设计/openSUSE-Leap适配-v0.0.9.md)
+运行 **openSUSE Leap 16.1** 的宿主需要支持 x86-64-v2，并与 SUSE 分属不同派系。Fedora 和 Leap 同时启用时，用 `unifier install --target opensuse-leap161 ./package.rpm` 指定目标。Leap 使用客体已信任的密钥校验本地 RPM。[Leap 适配说明](设计/openSUSE-Leap适配-v0.0.9.md)
 
 宿主须在兼容白名单内，并与客体分属不同发行版派系。Ubuntu 属于 Debian 派系。运行 `unifier compat matrix` 可查看当前宿主可用的目标。[宿主兼容规则](设计/发行版派系白名单与容器关系-2026-10-28.md)
 
 ## 安装
 
-从 [v0.0.8 发布页](https://github.com/Sidler4Hare/Unifier/releases/tag/v0.0.8) 下载 `unifier-0.0.8.tar.gz` 及同名 `.sha256` 文件，放在同一个目录。校验后解压到准备长期保留的位置。安装脚本会添加指向该目录的用户级命令入口。
+从 [v0.0.9 发布页](https://github.com/Sidler4Hare/Unifier/releases/tag/v0.0.9) 下载 `unifier-0.0.9.tar.gz` 及同名 `.sha256` 文件，放在同一个目录。校验后解压到准备长期保留的位置。安装脚本会添加指向该目录的用户级命令入口。
 
 ```sh
-sha256sum -c unifier-0.0.8.tar.gz.sha256 &&
-  tar -xzf unifier-0.0.8.tar.gz &&
-  cd unifier-0.0.8 &&
+sha256sum -c unifier-0.0.9.tar.gz.sha256 &&
+  tar -xzf unifier-0.0.9.tar.gz &&
+  cd unifier-0.0.9 &&
   python3 tools/install_unifier.py &&
   "$HOME/.local/bin/unifier" --version
 ```
 
-最后一条命令应输出 `Unifier 0.0.8`。将 `$HOME/.local/bin` 加入 `PATH` 后，即可使用下文的 `unifier` 命令。
+最后一条命令应输出 `Unifier 0.0.9`。将 `$HOME/.local/bin` 加入 `PATH` 后，即可使用下文的 `unifier` 命令。
 
 ## 快速开始
 
@@ -63,7 +64,7 @@ unifier run --target debian13 hello
 
 ## 升级与回退
 
-先正常退出由 Unifier 管理的应用，把新版本解压到独立目录，再在该目录执行 `python3 tools/install_unifier.py --upgrade`。保留旧版本目录和脚本输出的回退链接。切换前核对写死安装路径的桌面入口和软件包文件关联。原环境和应用登记继续使用同一个 `UNIFIER_HOME`。[升级与回退步骤](docs/v0.0.8.md#安装与升级)
+先正常退出由 Unifier 管理的应用，把新版本解压到独立目录，再在该目录执行 `python3 tools/install_unifier.py --upgrade`。保留旧版本目录和脚本输出的回退链接。切换前核对写死安装路径的桌面入口和软件包文件关联。原环境和应用登记继续使用同一个 `UNIFIER_HOME`。[升级与回退步骤](docs/v0.0.9.md#安装与升级)
 
 ## 相关文档
 
@@ -71,3 +72,7 @@ unifier run --target debian13 hello
 - [文件访问与权限](docs/统一文件访问与权限系统-20261113.md)
 - [项目当前状态](docs/当前状态.md)
 - [仓库维护与测试流程](docs/仓库维护.md)
+
+## 许可证
+
+Unifier 的原创代码和文档采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。除许可证列明的 Anthropic 及其他被排除方外，使用者可以按条款商用。第三方组件沿用各自的许可证。

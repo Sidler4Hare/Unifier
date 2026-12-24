@@ -23,9 +23,10 @@ from unifier import __version__
 
 
 SOURCE_DIRS = ("src", "tools", "tests", "config", "fixtures", "bin", "docs", "设计")
-SOURCE_FILES = ("README.md", "README.zh-CN.md", "pyproject.toml", "HANDOFF.md", "AGENTS.md", ".gitignore", ".gitattributes")
+SOURCE_FILES = ("LICENSE", "README.md", "README.zh-CN.md", "pyproject.toml", "HANDOFF.md", "AGENTS.md", ".gitignore", ".gitattributes")
 RUNTIME_DIRS = ("bin", "src")
 RUNTIME_FILES = (
+    "LICENSE",
     "config/targets.toml",
     "config/images.lock.json",
     "tools/install_unifier.py",

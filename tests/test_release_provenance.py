@@ -66,6 +66,7 @@ class ReleaseProvenance(unittest.TestCase):
         with tarfile.open(a['path']) as archive:
             archive.extractall(self.work/'unpacked', filter='data')
         extracted = self.work/'unpacked/unifier-1.2.3.dev0'
+        self.assertEqual((extracted / "LICENSE").read_bytes(), (self.root / "LICENSE").read_bytes())
         self.assertEqual((extracted/'README.zh-CN.md').read_bytes(),
                          (self.root/'README.zh-CN.md').read_bytes())
         with contextlib.redirect_stdout(io.StringIO()):
@@ -243,6 +244,7 @@ class ReleaseProvenance(unittest.TestCase):
         with tarfile.open(result["path"]) as archive:
             archive.extractall(self.work / "runtime-unpacked", filter="data")
         extracted = self.work / "runtime-unpacked/unifier-1.2.3.dev0"
+        self.assertEqual((extracted / "LICENSE").read_bytes(), (self.root / "LICENSE").read_bytes())
         manifest = json.loads((extracted / "BUNDLE-MANIFEST.json").read_text())
         self.assertEqual(manifest["bundle_profile"], "runtime")
         for expected in ("bin/tool", "src/unifier/__init__.py", "tools/unifier.py",
